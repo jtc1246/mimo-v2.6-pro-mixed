@@ -1,0 +1,7 @@
+cmake_build/
+__pycache__/
+*.log
+*.npz
+_*.txt
+_gh_*.json
+.keys/

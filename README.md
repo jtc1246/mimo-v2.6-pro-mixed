@@ -1,0 +1,41 @@
+# mimo_v2.6_pro_mixed
+
+MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注意力/KV/dense/embed/lm_head) + 4x Atlas 300I Duo 共 8x 310P3 (全部 384 个路由专家 **W2A8 affine** 张量并行)。自研引擎, 不依赖推理框架, 架构移植自 [glm5.3-mixed](https://github.com/jtc1246/glm5.3-mixed)。
+
+权重 = 自包含量化 checkpoint `mimo_int2_aff_v1` (318GB, 专家 2.625 bpw = 2bit 码 + s fp16@g128 + b fp16@g32; 注意力/dense q4_K, embed q4_K, lm_head q6_K; 格式见 mimo_quant/quant_format.md)。磁盘文件只读, 全部格式转换在加载期。
+
+## 当前状态 (decode 完成)
+
+- ✅ decode 端到端 (GPU + 8 芯 NPU): 浅 ctx **~27 ms/token (37 tok/s)**; 相位分解 (MIMO_PROF=1): GPU 注意力链 11.1 + 等 NPU 12.3 (178µs/层) + 路由 2.1 + 归约 0.4
+- ✅ NPU 片上严格 2.625 bpw (每芯 41.0GB): 不存 W2 修正平面, Σu 由 **m=2 mmad 的第二行 (全 1 向量) 同条指令现算** (C0−128·C1 整数域精确, 精度优于存 f32 W2); 单芯单测 gu/down vs f64 相对 <1e-6, hrep 逐字节一致, 整层链 125.8µs = gu 69.8 + down 53.4 (300 Gw/s; 存 W2 版 119µs, 2.625 的代价 ~6%)
+- ✅ KV 全 Q8_0 (ggml 语义) + SWA 层 2048 槽环形 (窗口 128): **1M ctx = 28.9GB, 默认 MIMO_CTX=1048576**
+- ✅ 正确性: 逐层对照 vs 官方 bf16 modeling (同路由下层 0-55 rel ≤0.008, 最终 logits GPU 路径 top1 一致/KL 9e-5, NPU 路径 (A8) top1 一致/KL ~1.4e-3); 自写 tokenizer 与官方逐 id 一致
+- ⏳ 待做: prefill 批量 (chunk + NPU W2→fp16), OpenAI 服务, decode CUDA Graph, 磁盘前缀缓存
+
+## 用法
+
+```bash
+source $CANN_HOME/set_env.sh
+MIMO_CTX=131072 python -u -c "import mimo; mimo.init(); ..."   # ctypes 包装见 mimo.py
+```
+
+环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/mimo_int2_final), `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解)。
+
+## 设备分工与显存/容量账
+
+- GPU (RTX 6000D 89.8GB): 注意力 qkv/o q4_K (10.7GB) + 层0 dense + embed q4_K + lm_head Q8_0 (加载期从 q6_K 转) + 路由 f32 + 全部 KV。**KV = Q8_0 四平面 (值 u8 + 块 scale fp16), 全注意力层 (10 个) 全长 + SWA 层 (60 个) 2048 槽环形 (窗口 128)**: 1M ctx 共 28.9GB
+- NPU (8x 310P3, 每芯可分配 48.2GB): 每芯 41.0GB = 69 层 x384 专家 x1.477MiB (gate/up 各 256 行 + down 256 列切片, 严格 2.625 bpw)
+- 未来 6x 300i duo / W4A8 g128: 芯数/格式常量 + repack_w2.h 打包 + enqueue_layer kernel 选择集中在 src/npu.h; down kernel 的 2 组/芯切片假设需配套改 (12 芯时 2048 不整除, gu/down 切分要重设计)
+
+## 目录
+
+- `src/` — `mimo.cpp` (host 主体) + `kernels.cu` (CUDA: q4_K/Q8_0 gemv, GQA+SWA+sink flash-decoding 注意力, rope, W2 affine 回退 gemv) + `kernels_mimo_npu.cpp` (Ascend C: W2A8 affine gu/down + doorbell) + `npu.h` (8 芯调度 + 加载期 repack) + `repack_w2.h` + `bar.h` + `cu.h`; `compile.sh` 一键编译 `libmimo.so` (需 CANN_HOME + conda env local_llm 的 nvcc)
+- `mimo.py` — ctypes 包装 (init/step/step_dbg/kvrow/route)
+- `tests/` — `ref_dump.py` (官方 modeling + checkpoint 的逐层参考 dump, conda env quant, 支持 --force-route 同路由对照) + `test_layer.py` (引擎逐层对照) + `run_long_test.sh` (448 token 长文本全流程, 覆盖 SWA 窗口/sink 深度/多段注意力) + `test_gen.py` (贪心生成 vs generate_final 历史输出) + `npu_w2moe/` (NPU 单芯专家链单测 + 压测)
+
+## W2A8 affine NPU 格式要点
+
+checkpoint 语义 w = u*s + b (u∈0..3 无符号), 零点全部由 b 吸收 → y_g = (s·sx/4^j)·(C0 − 128·C1) + Σ_j B_j·(sx·Sxj): **一条 m=2 mmad 同时出 C0 (A 行0 = xu) 与 C1 (A 行1 = 全 1) = Σu·4^j** (C0−128·C1 = Σ u·4^j·(xu−128) 为 |<4M| 整数, f32 精确, 无相消问题, 也省掉了 w4a8 式 W2 f32 修正平面 → 片上严格 2.625 bpw)。b8 的 m=2 A fractal 布局 = 每 512B [16m][32k] 行主序 (每 m 行 32B, tests/npu_m2probe 实测); A 膨胀 4 倍 (2048B/组) 超 L0A, gu 的 k 分两半、半在外层/双 acc 常驻只装 2 次。B=b 原值 fp16; 激活 aux 5 平面 [sx | sx·Sxj(4 个 per-32 子段和)]。
+
+- gate/up: 每芯 256 行, k=6144, 4 组/sp 包字节 (w2sd 布局), 每核独吞一专家; x 紧凑上传 (7KB), m=2 布局片上 strided DataCopy 散射生成; 尾部融合 silu·路由权 + qx8(h)
+- down: 每芯 k 切片 256 (= 2 个 g128 组), **每组拆两个 64k 半组 m=2 mmad** (byte 的 4 个 crumb = 2 组 x 2 半组; A = 片上产出的 hrep, 每 64-半组一个 1024B 槽: 行0 = xu 由 gu 尾部写, 行1 = 全 1 host 初始化一次), 保持 2.625 bpw 不膨胀
