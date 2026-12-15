@@ -49,6 +49,16 @@ def step_dbg2(token):  # (resid [71][D], aout [70][D], fout [70][D])
     _lib.mimo_step_dbg2(token, r.ctypes.data_as(fp), a.ctypes.data_as(fp), f.ctypes.data_as(fp))
     return r, a, f
 
+def prefill(tokens, want_logits=True):  # 批量吃进 prompt (chunk<=1024), 返回最后一个 token 的 logits
+    _lib.mimo_prefill.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+    arr = (ctypes.c_int * len(tokens))(*tokens)
+    if not want_logits:
+        _lib.mimo_prefill(arr, len(tokens), None)
+        return None
+    out = np.empty(VOCAB, dtype=np.float32)
+    _lib.mimo_prefill(arr, len(tokens), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+    return out
+
 def kvrow(layer, p):  # [2560] f32: K 8头x192 + V 8头x128
     out = np.empty(2560, dtype=np.float32)
     _lib.mimo_dbg_kvrow(layer, p, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
