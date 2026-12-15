@@ -1,4 +1,0 @@
-blocks=156 (1/SM) f32acc: 282.94 ms, 144.5 TFLOPS
-blocks=312 (2/SM) f32acc: 564.46 ms, 144.9 TFLOPS
-blocks=156 (1/SM) f16acc: 282.58 ms, 144.7 TFLOPS
-blocks=312 (2/SM) f16acc: 565.88 ms, 144.5 TFLOPS

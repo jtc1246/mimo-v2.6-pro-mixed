@@ -6,3 +6,7 @@ _*.txt
 _gh_*.json
 .keys/
 tests/probe_bw
+tests/probe_tc
+src/ptxas_v.txt
+tests/probe_tc_clk.txt
+tests/probe_tc_out.txt
