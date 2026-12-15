@@ -224,7 +224,7 @@ void attention(int L) {
     CUdeviceptr vs_l = G_vs + G_kvoff[L] * (KV_H * VHD / 32) * 2;
     Cu::launch(F_gemv_q4k, (QKV_N + 1) / 2, 1, 64, G_qkvw + QKV_B * L, RB_D, D, QKV_N, G_xh, G_qkv);
     Cu::launch(F_rope, 34, 1, 128, G_qkv, G_dyn, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm);
-    Cu::launch(G_dec_attn ? F_attn_dec_mma : F_attn, KV_H, 64, 128, kq_l, ks_l, vq_l, vs_l, G_qkv, G_dyn, SCALE, swa ? WIN : 0, rsm, G_po, G_pml); // 段数与 kernels.cu NSEG 一致
+    Cu::launch(G_dec_attn ? F_attn_dec_mma : F_attn, KV_H, 128, 128, kq_l, ks_l, vq_l, vs_l, G_qkv, G_dyn, SCALE, swa ? WIN : 0, rsm, G_po, G_pml); // 段数与 kernels.cu NSEG 一致
     Cu::launch(F_attn_mrg, N_HEAD, 1, 128, G_po, G_pml, G_dyn, swa ? WIN : 0, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, G_att16);
     Cu::launch(F_gemv_q4k_sk, D, 1, 128, G_ow + O_B * L, RB_O, O_K, D, G_att16, G_aout);
 }
@@ -574,8 +574,8 @@ void mimo_init(const char* dir, int gpu) {
     G_fout = Cu::alloc(D * 4);
     G_h16 = Cu::alloc(FF_DENSE * 2);
     G_logits = Cu::alloc((uint64_t)VOCAB * 4);
-    G_po = Cu::alloc((uint64_t)64 * N_HEAD * VHD * 4);
-    G_pml = Cu::alloc((uint64_t)64 * N_HEAD * 8);
+    G_po = Cu::alloc((uint64_t)128 * N_HEAD * VHD * 4);
+    G_pml = Cu::alloc((uint64_t)128 * N_HEAD * 8);
     G_expd = Cu::alloc(TOPK * SLOT_B);
     G_dyn = Cu::alloc(16);
     G_dyn_h = (int32_t*)Cu::alloc_pinned(16);

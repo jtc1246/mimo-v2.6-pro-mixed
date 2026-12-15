@@ -6,7 +6,7 @@
 namespace {
 
 constexpr int N_HEAD = 128, KV_H = 8, HD = 192, VHD = 128, ROPE_D = 64; // GQA: 128 q 头 x192, 8 kv 头, v=128, rope 只转前 64 维
-constexpr int NSEG = 64; // 注意力 flash-decoding 分段数 (深 ctx 并行度: 8 kvh x NSEG 个 block)
+constexpr int NSEG = 128; // 注意力 flash-decoding 分段数 (深 ctx 并行度: 8 kvh x NSEG 个 block; 128 比 64 访存模式 +6%, probe_bw)
 
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 __device__ __forceinline__ float bf2f(uint16_t b) { // bf16 -> f32
@@ -450,13 +450,56 @@ __global__ void __launch_bounds__(128) k_attn_dec(const uint8_t* kq, const __hal
     if (tid < 16) pml[seg * N_HEAD + kvh * 16 + tid] = make_float2(sml[tid][0], sml[tid][1]);
 }
 
+// decode K/V tile 的 GM 预取 (每线程至多 3 个 16B 任务, 寄存器暂存; latency 与上一 tile 的 compute 重叠) 与 反量化落 smem
+constexpr int DEC_NT = 16 * (HD / 16) + 16 * (VHD / 16); // K+V 任务数 (192+128)
+__device__ __forceinline__ void dec_kv_ld(const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs, int kvh, int base, int tb, int slen, int rsm, int tid, uint4* u4, __half* sc, int* ok) {
+    int tl = slen - tb < 16 ? slen - tb : 16; // tb 越界时 tl<=0 全空
+#pragma unroll
+    for (int tk = 0; tk < 3; tk++) {
+        int id = tid + tk * 128;
+        ok[tk] = 0;
+        if (id >= DEC_NT) continue;
+        int isv = id >= 16 * (HD / 16), kr, g;
+        if (!isv) { kr = id / (HD / 16); g = id % (HD / 16); }
+        else { int v = id - 16 * (HD / 16); kr = v / (VHD / 16); g = v % (VHD / 16); }
+        if (kr >= tl) continue;
+        int slot = (base + tb + kr) & rsm;
+        if (!isv) {
+            u4[tk] = ((const uint4*)(kq + ((uint64_t)slot * KV_H + kvh) * HD))[g];
+            sc[tk] = ks[(uint64_t)slot * (KV_H * HD / 32) + kvh * (HD / 32) + (g >> 1)];
+        } else {
+            u4[tk] = ((const uint4*)(vq + ((uint64_t)slot * KV_H + kvh) * VHD))[g];
+            sc[tk] = vs[(uint64_t)slot * (KV_H * VHD / 32) + kvh * (VHD / 32) + (g >> 1)];
+        }
+        ok[tk] = 1;
+    }
+}
+
+__device__ __forceinline__ void dec_kv_st(__half (*sk)[HD + 8], __half (*sv)[VHD + 8], int tid, const uint4* u4, const __half* sc, const int* ok) {
+#pragma unroll
+    for (int tk = 0; tk < 3; tk++) {
+        int id = tid + tk * 128;
+        if (id >= DEC_NT) continue;
+        __half2 w[8];
+        if (ok[tk]) q8row16h(u4[tk], sc[tk], w);
+        else
+#pragma unroll
+            for (int p = 0; p < 8; p++) w[p] = __float2half2_rn(0.0f);
+        __half* dst;
+        if (id < 16 * (HD / 16)) dst = &sk[id / (HD / 16)][(id % (HD / 16)) * 16];
+        else { int v = id - 16 * (HD / 16); dst = &sv[v / (VHD / 16)][(v % (VHD / 16)) * 16]; }
+        *(uint4*)dst = *(uint4*)w;
+        *(uint4*)(dst + 8) = *(uint4*)(w + 4);
+    }
+}
+
 // decode 注意力 mma 分段版 (默认): grid (8 kv头, NSEG), block 128 = 4 warp; 16-key tile 协作合并反量化 (修标量版的非合并读),
 // S = Q x K^T mma (4 warp 分 12 kstep, smem 归约), 在线 softmax 后 P x V mma (warp 分 32 v 列)
 // 精度 = 业界标准 (用户定): q/P 过 f16 进 tensor core (vLLM/官方是 bf16 还更粗), f32 累加, 无溢出面 (P<=1, q/K hidden 量级)
 __global__ void __launch_bounds__(128) k_attn_dec_mma(const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs, const float* q, const int* dyn, float scale, int win, int rsm, float* po, float2* pml) {
-    constexpr int KB = 16, SK = HD + 8, SV = VHD + 8;
+    constexpr int KB = 16, SK = HD + 8, SV = VHD + 8, DSC = KB + 1; // scc 行距 17 消 bank 冲突 (同 PFA_SCW)
     __shared__ __align__(16) __half sq[16][SK], sk[KB][SK], sv[KB][SV];
-    __shared__ __align__(16) float scc[4][16 * KB];
+    __shared__ __align__(16) float scc[4][16 * DSC];
     __shared__ __align__(16) __half sp[16][KB + 8];
     __shared__ float sM[16], sL[16], sF[16];
     int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, kvh = blockIdx.x, seg = blockIdx.y;
@@ -468,35 +511,18 @@ __global__ void __launch_bounds__(128) k_attn_dec_mma(const uint8_t* kq, const _
     int slen = len - i0 < segl ? len - i0 : segl;
     for (int i = tid; i < 16 * HD; i += 128) sq[i / HD][i % HD] = __float2half(q[(uint64_t)(kvh * 16) * HD + i]);
     if (tid < 16) { sM[tid] = -1e30f; sL[tid] = 0.0f; }
+    float lscale = scale * 1.4426950408889634f; // log2(e): softmax 走 log2 域
     float o[4][4] = {}; // 本 warp [16 头][32 v] 累加器
+    uint4 r_u4[3];
+    __half r_sc[3];
+    int r_ok[3];
+    dec_kv_ld(kq, ks, vq, vs, kvh, t0 + i0, 0, slen, rsm, tid, r_u4, r_sc, r_ok); // tile0 预取
     for (int tb = 0; tb < slen; tb += KB) {
         int tl = slen - tb < KB ? slen - tb : KB;
+        __syncthreads(); // 等上一 tile 的 PV 读完 sk/sv
+        dec_kv_st(sk, sv, tid, r_u4, r_sc, r_ok);
         __syncthreads();
-        for (int i = tid; i < KB * (HD / 16); i += 128) { // K tile 反量化 (范围外清零)
-            int kr = i / (HD / 16), g = i % (HD / 16);
-            __half2 w[8];
-            if (kr < tl) {
-                int slot = (t0 + i0 + tb + kr) & rsm;
-                q8row16h(((const uint4*)(kq + ((uint64_t)slot * KV_H + kvh) * HD))[g], ks[(uint64_t)slot * (KV_H * HD / 32) + kvh * (HD / 32) + (g >> 1)], w);
-            } else
-#pragma unroll
-                for (int p = 0; p < 8; p++) w[p] = __float2half2_rn(0.0f);
-            *(uint4*)&sk[kr][g * 16] = *(uint4*)w;
-            *(uint4*)&sk[kr][g * 16 + 8] = *(uint4*)(w + 4);
-        }
-        { // V tile
-            int kr = tid >> 3, g = tid & 7;
-            __half2 w[8];
-            if (kr < tl) {
-                int slot = (t0 + i0 + tb + kr) & rsm;
-                q8row16h(((const uint4*)(vq + ((uint64_t)slot * KV_H + kvh) * VHD))[g], vs[(uint64_t)slot * (KV_H * VHD / 32) + kvh * (VHD / 32) + (g >> 1)], w);
-            } else
-#pragma unroll
-                for (int p = 0; p < 8; p++) w[p] = __float2half2_rn(0.0f);
-            *(uint4*)&sv[kr][g * 16] = *(uint4*)w;
-            *(uint4*)&sv[kr][g * 16 + 8] = *(uint4*)(w + 4);
-        }
-        __syncthreads();
+        dec_kv_ld(kq, ks, vq, vs, kvh, t0 + i0, tb + KB, slen, rsm, tid, r_u4, r_sc, r_ok); // 下一 tile 的 GM 读与本 tile compute 重叠
         { // S 部分和: warp wp 负责 ksteps [wp*3, +3)
             float cS[2][4] = {};
 #pragma unroll
@@ -511,25 +537,31 @@ __global__ void __launch_bounds__(128) k_attn_dec_mma(const uint8_t* kq, const _
             int g = lane >> 2, t4 = lane & 3;
 #pragma unroll
             for (int nt = 0; nt < 2; nt++) {
-                scc[wp][g * KB + nt * 8 + t4 * 2] = cS[nt][0];
-                scc[wp][g * KB + nt * 8 + t4 * 2 + 1] = cS[nt][1];
-                scc[wp][(g + 8) * KB + nt * 8 + t4 * 2] = cS[nt][2];
-                scc[wp][(g + 8) * KB + nt * 8 + t4 * 2 + 1] = cS[nt][3];
+                scc[wp][g * DSC + nt * 8 + t4 * 2] = cS[nt][0];
+                scc[wp][g * DSC + nt * 8 + t4 * 2 + 1] = cS[nt][1];
+                scc[wp][(g + 8) * DSC + nt * 8 + t4 * 2] = cS[nt][2];
+                scc[wp][(g + 8) * DSC + nt * 8 + t4 * 2 + 1] = cS[nt][3];
             }
         }
         __syncthreads();
-        if (tid < 16) { // 每头在线 softmax (tl 外 P=0)
+        if (wp == 0) { // 在线 softmax: warp0 32 lane 全员 (lane = (头 r2, 半 kh) 各管 8 key), log2 域 exp2f (prefill 同款)
+            int r2 = lane & 15, kh = lane >> 4;
             float mx = -1e30f;
-            for (int k2 = 0; k2 < tl; k2++) mx = fmaxf(mx, (scc[0][tid * KB + k2] + scc[1][tid * KB + k2] + scc[2][tid * KB + k2] + scc[3][tid * KB + k2]) * scale);
-            float nM = fmaxf(sM[tid], mx), f = expf(sM[tid] - nM), sum = 0;
-            for (int k2 = 0; k2 < KB; k2++) {
-                float p = k2 < tl ? expf((scc[0][tid * KB + k2] + scc[1][tid * KB + k2] + scc[2][tid * KB + k2] + scc[3][tid * KB + k2]) * scale - nM) : 0.0f;
-                sp[tid][k2] = __float2half(p);
+            for (int k2 = kh * 8; k2 < kh * 8 + 8; k2++)
+                if (k2 < tl) mx = fmaxf(mx, (scc[0][r2 * DSC + k2] + scc[1][r2 * DSC + k2] + scc[2][r2 * DSC + k2] + scc[3][r2 * DSC + k2]) * lscale);
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 16));
+            float nM = fmaxf(sM[r2], mx), f = exp2f(sM[r2] - nM), sum = 0;
+            for (int k2 = kh * 8; k2 < kh * 8 + 8; k2++) {
+                float p = k2 < tl ? exp2f((scc[0][r2 * DSC + k2] + scc[1][r2 * DSC + k2] + scc[2][r2 * DSC + k2] + scc[3][r2 * DSC + k2]) * lscale - nM) : 0.0f;
+                sp[r2][k2] = __float2half(p);
                 sum += p;
             }
-            sF[tid] = f;
-            sL[tid] = sL[tid] * f + sum;
-            sM[tid] = nM;
+            sum += __shfl_xor_sync(0xffffffffu, sum, 16);
+            if (lane < 16) {
+                sF[r2] = f;
+                sL[r2] = sL[r2] * f + sum;
+                sM[r2] = nM;
+            }
         }
         __syncthreads();
         { // O 重标 + PV: 本 warp v 列 [wp*32, +32)
@@ -560,7 +592,7 @@ __global__ void __launch_bounds__(128) k_attn_dec_mma(const uint8_t* kq, const _
         d0[0] = o[nt][0], d0[1] = o[nt][1];
         d1[0] = o[nt][2], d1[1] = o[nt][3];
     }
-    if (tid < 16) pml[seg * N_HEAD + kvh * 16 + tid] = make_float2(sM[tid], sL[tid]);
+    if (tid < 16) pml[seg * N_HEAD + kvh * 16 + tid] = make_float2(sM[tid] * 0.6931471805599453f, sL[tid]); // M 乘 ln2 回 e 域, merge/标量路径零改动
 }
 
 // 合并各段 + sink (SWA 层): sink 作为额外 softmax 列只进分母; grid 128 头, block 128 (v 维每线程一个)

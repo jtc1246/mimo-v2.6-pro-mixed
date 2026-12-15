@@ -5,3 +5,4 @@ __pycache__/
 _*.txt
 _gh_*.json
 .keys/
+tests/probe_bw
