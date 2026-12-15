@@ -1,7 +1,7 @@
 // 单芯 prefill fp16 专家链单测: k_pf_gu (行聚集+打包+W2->fp16 gemm+silu 入 hp 池) -> k_pf_down (行切 gemm + 原子散射 + y16)
 // 随机专家 (checkpoint 字节格式, repack_w2 打包) + 随机 x 池 + 随机 token->专家分配 (含多 chunk / 尾部 padding / 单 token 专家)
 // 对拍: ① hp 池 vs host 镜像 (f64 gemm + 镜像 half 反量化 + f32 silu 链, 宽松容差) ② down y vs 以 kernel 实际 hp 为输入的 f64 参考 (紧) ③ y16 vs y
-// 用法: pf_test [iters T]  (iters>0 时测 T token 的整链耗时)
+// 用法: pf_test [iters T nexp verify]  (iters>0 测整链耗时; nexp = 分配池专家数, 默认 12+1; verify=0 跳过对拍只测速)
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
 #include "aclrtlaunch_k_pf_gu.h"
@@ -46,7 +46,8 @@ uint16_t f2h(float f) { // f32 -> fp16 RNE (次正规钳 0, 与设备 Cast/repac
     return (uint16_t)(s | ((uint32_t)(ne << 10) + mant));
 }
 
-const int D = 6144, ROWS = 256, KS = 48, T_DEF = 96, TOPK = 8, NEXP = 384, NE_BLOB = 32, PF_MC = 64, PF_T = 1024;
+const int D = 6144, ROWS = 256, KS = 48, T_DEF = 96, TOPK = 8, NEXP = 384, PF_MC = 64, PF_T = 1024;
+int NE_BLOB = 32, NE_POOL = 12; // blob 专家槽数 / 分配池大小 (nexp 参数同时抬高两者)
 const uint64_t SPB_GU = 43008, GU_BLK = 12 * SPB_GU, EXP_GU = 2 * GU_BLK;
 const uint64_t SPB_DN = 21504, EXP_DN = 8 * 3 * SPB_DN, EXP_B = EXP_GU + EXP_DN;
 const uint64_t PF_XP = 48ull * 4 * 4096, PF_YG = 64ull * 512 * 4, PF_SCR = PF_XP + PF_YG;
@@ -77,6 +78,8 @@ float wmir(const Mat& m, int row, int k) {
 int main(int argc, char** argv) {
     int iters = argc > 1 ? atoi(argv[1]) : 0;
     int T = argc > 2 ? atoi(argv[2]) : T_DEF;
+    if (argc > 3 && atoi(argv[3]) > 0) { NE_POOL = atoi(argv[3]); NE_BLOB = NE_POOL < 384 ? NE_POOL + 1 : 384; }
+    int verify = argc > 4 ? atoi(argv[4]) : 1;
     ck(aclInit(nullptr), "aclInit");
     ck(aclrtSetDevice(0), "SetDevice");
     aclrtStream stream = nullptr;
@@ -135,11 +138,13 @@ int main(int argc, char** argv) {
     for (auto& v : xpool) v = f2h((float)(rnd01() * 4 - 2));
     std::vector<int> sel((size_t)T * TOPK);
     std::vector<float> selw((size_t)T * TOPK);
+    std::vector<int> pool0(NE_POOL);
+    for (int i = 0; i < NE_POOL; i++) pool0[i] = i;
     for (int t = 0; t < T; t++) {
-        int pool[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-        for (int i = 0; i < 8; i++) std::swap(pool[i], pool[i + rng() % (12 - i)]);
+        std::vector<int> pool = pool0;
+        for (int i = 0; i < 8; i++) std::swap(pool[i], pool[i + rng() % (NE_POOL - i)]);
         for (int i = 0; i < 8; i++) { sel[t * TOPK + i] = pool[i]; selw[t * TOPK + i] = (float)(0.05 + 0.25 * rnd01()); }
-        if (t == 0) sel[7] = 30;
+        if (t == 0 && NE_BLOB > NE_POOL) sel[7] = NE_POOL; // 单 token 专家
     }
     // meta: etab/tix/wrt/hoff (与引擎 host 同构)
     std::vector<int32_t> etab(NEXP * 2, 0), tix((size_t)PF_T * 8 + 8, 0), hoff(NEXP, 0);
@@ -212,7 +217,7 @@ int main(int argc, char** argv) {
     };
     // ① hp vs host 镜像参考 (f64 gemm + f32 silu 链)
     double hp_err = 0, hp_mag = 0;
-    {
+    if (verify) {
         std::vector<std::thread> ths;
         std::vector<double> terr(16, 0), tmag(16, 0);
         for (int th = 0; th < 16; th++) ths.emplace_back([&, th] {
@@ -243,10 +248,10 @@ int main(int argc, char** argv) {
         for (auto& t : ths) t.join();
         for (int i = 0; i < 16; i++) { hp_err = std::max(hp_err, terr[i]); hp_mag = std::max(hp_mag, tmag[i]); }
     }
-    std::printf("📊 hp (gu+silu): 最大绝对误差 %.3g (参考最大 %.3g, 相对 %.3g)\n", hp_err, hp_mag, hp_err / hp_mag);
+    if (verify) std::printf("📊 hp (gu+silu): 最大绝对误差 %.3g (参考最大 %.3g, 相对 %.3g)\n", hp_err, hp_mag, hp_err / hp_mag);
     // ② down y vs 以 kernel hp 为输入的 f64 参考
     double y_err = 0, y_mag = 0, y16_err = 0;
-    {
+    if (verify) {
         std::vector<std::thread> ths;
         std::vector<double> terr(16, 0), tmag(16, 0), t16(16, 0);
         for (int th = 0; th < 16; th++) ths.emplace_back([&, th] {
@@ -276,8 +281,8 @@ int main(int argc, char** argv) {
         for (auto& t : ths) t.join();
         for (int i = 0; i < 16; i++) { y_err = std::max(y_err, terr[i]); y_mag = std::max(y_mag, tmag[i]); y16_err = std::max(y16_err, t16[i]); }
     }
-    std::printf("📊 down y: 最大绝对误差 %.3g (参考最大 %.3g, 相对 %.3g); y16 相对差 %.3g\n", y_err, y_mag, y_err / y_mag, y16_err);
-    bool ok = hp_err / hp_mag < 2e-3 && y_err / y_mag < 2e-4 && y16_err < 1e-3;
+    if (verify) std::printf("📊 down y: 最大绝对误差 %.3g (参考最大 %.3g, 相对 %.3g); y16 相对差 %.3g\n", y_err, y_mag, y_err / y_mag, y16_err);
+    bool ok = !verify || (hp_err / hp_mag < 2e-3 && y_err / y_mag < 2e-4 && y16_err < 1e-3);
     if (iters > 0) { // 整链耗时 (单芯)
         for (int i = 0; i < 2; i++) {
             ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, stream, d_w, d_etab, d_hoff, d_tix, d_wrt, d_xpool, d_scr, d_hp, 0, T, 1 << 30, d_flag, 0, 0), "wg");
@@ -291,7 +296,15 @@ int main(int argc, char** argv) {
         }
         ck(aclrtSynchronizeStream(stream), "sync");
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / iters;
-        std::printf("⏱️ 整链 %.2f ms (T=%d, %d 命中)\n", dt * 1e3, T, T * TOPK);
+        auto t1 = std::chrono::steady_clock::now(); // gu 单独
+        for (int i = 0; i < iters; i++) ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, stream, d_w, d_etab, d_hoff, d_tix, d_wrt, d_xpool, d_scr, d_hp, 0, T, 1 << 30, d_flag, 0, 0), "g2");
+        ck(aclrtSynchronizeStream(stream), "sync");
+        double dtg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() / iters;
+        auto t2 = std::chrono::steady_clock::now(); // down 单独
+        for (int i = 0; i < iters; i++) ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, stream, d_w, d_etab, d_hoff, d_tix, d_hp, d_y, d_y16, 0, T, 1 << 30, d_flag, 0, 0), "d2");
+        ck(aclrtSynchronizeStream(stream), "sync");
+        double dtd = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() / iters;
+        std::printf("⏱️ 整链 %.2f ms (gu %.2f + down %.2f; T=%d, %d 命中, 池 %d 专家, 权重 %.0f MB)\n", dt * 1e3, dtg * 1e3, dtd * 1e3, T, T * TOPK, NE_POOL, (double)NE_POOL * EXP_B / 1e6);
     }
     std::printf(ok ? "✅ prefill fp16 专家链对拍通过\n" : "❌ 对拍失败\n");
     std::fflush(stdout);

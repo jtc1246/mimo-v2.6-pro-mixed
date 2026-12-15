@@ -135,6 +135,17 @@ __device__ __forceinline__ void q8row16(uint4 v, __half d, float* kv) { // 行�
     }
 }
 
+__device__ __forceinline__ void q8row16h(uint4 v, __half d, __half2* w) { // q8row16 的 f16 输出版 (同值, 少一步转 f32)
+    const uint32_t ws[4] = {v.x, v.y, v.z, v.w};
+    const half2 dh = __half2half2(d), off = __float2half2_rn(1152.0f);
+#pragma unroll
+    for (int p = 0; p < 4; p++) {
+        b4h(ws[p] ^ 0x80808080u, off, w + p * 2);
+        w[p * 2] = __hmul2(w[p * 2], dh);
+        w[p * 2 + 1] = __hmul2(w[p * 2 + 1], dh);
+    }
+}
+
 // W2 affine (mimo_int2_aff_v1 §5) 行内积: w = u*s + b, u 2bit 低位在前, s fp16@g128, b fp16@g32
 // 每 lane 一个 g32 子组 (8 字节), acc += s[j/4]*Σ(u·x) + b[j]*Σx; 整 warp 一行
 __device__ __forceinline__ float w2aff_row_dot(const uint8_t* u2, const uint8_t* s, const uint8_t* b, int k, const __half* x) {
@@ -479,6 +490,11 @@ __device__ __forceinline__ void ldm4(uint32_t* r, const __half* p) { // ldmatrix
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
 
+__device__ __forceinline__ void ldm4t(uint32_t* r, const __half* p) { // ldmatrix x4 转置 (行主序 [k][n] 取 B 操作数)
+    uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+
 __device__ __forceinline__ void dq8h_q4k(const uint8_t* row, int sb, int e8, half2* w) { // q4_K 第 sb 超块第 e8 组 8 个元素 -> fp16
     const uint8_t* b = row + (size_t)sb * 144;
     float d1, m1;
@@ -675,6 +691,119 @@ __global__ void __launch_bounds__(128) k_attn_pf(const uint8_t* kq, const __half
     }
 #pragma unroll
     for (int h = 0; h < 16; h++) ATT[(uint64_t)t * 16384 + (uint64_t)(kvh * 16 + h) * VHD + tid] = __float2half(o[h] / sml[h][1]);
+}
+
+// GQA prefill 注意力 mma 版: grid (8 kv头, T), block 128 = 4 warp; 每块 1 (token, kv头) 的 16 q 头
+// 16-key tile: K/V 反量化一次 f16 入 smem, S = Q(f16) x K^T 走 mma (4 warp 按 192 k 维分摊, smem 归约),
+// 在线 softmax (sink 初值 M=sink/L=1) 后 P(f16) x V 按 v 维 4 warp 分; 结构自 glm k_attn_pf_mma
+__global__ void __launch_bounds__(128) k_attn_pf_mma(const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs, const float* QKV, int pos0, float scale, int win, int rsm, const float* sink, __half* ATT, int qkvn) {
+    constexpr int KB = 16, SK = HD + 8, SV = VHD + 8; // smem 行距 (+8 half 防 bank 冲突)
+    __shared__ __align__(16) __half sq[16][SK], sk[KB][SK], sv[KB][SV];
+    __shared__ __align__(16) float scc[4][16 * KB]; // 4 warp 的 S 部分和
+    __shared__ __align__(16) __half sp[16][KB + 8]; // P 矩阵 (PV 的 A 操作数)
+    __shared__ float sM[16], sL[16], sF[16];
+    int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, kvh = blockIdx.x, t = blockIdx.y;
+    int pos = pos0 + t, n = pos + 1;
+    int t0 = (win && n > win) ? n - win : 0, len = n - t0;
+    const float* q = QKV + (uint64_t)t * qkvn + (uint64_t)(kvh * 16) * HD;
+    for (int i = tid; i < 16 * HD; i += 128) sq[i / HD][i % HD] = __float2half(q[i]);
+    if (tid < 16) {
+        sM[tid] = sink ? sink[kvh * 16 + tid] : -1e30f;
+        sL[tid] = sink ? 1.0f : 0.0f;
+    }
+    float o[4][4] = {}; // 本 warp v 列条带 [16 头][32 v] 的 PV 累加器 (mma C 片段布局: 2 vt x 2 ntile)
+    for (int i0 = 0; i0 < len; i0 += KB) {
+        int tl = len - i0 < KB ? len - i0 : KB;
+        __syncthreads(); // 上一轮 PV 读完 sv
+        for (int i = tid; i < KB * (HD / 16); i += 128) { // K 16 行反量化 f16 (len 外清零)
+            int kr = i / (HD / 16), g = i % (HD / 16);
+            __half2 w[8];
+            if (kr < tl) {
+                int slot = (t0 + i0 + kr) & rsm;
+                q8row16h(((const uint4*)(kq + ((uint64_t)slot * KV_H + kvh) * HD))[g], ks[(uint64_t)slot * (KV_H * HD / 32) + kvh * (HD / 32) + (g >> 1)], w);
+            } else
+#pragma unroll
+                for (int p = 0; p < 8; p++) w[p] = __float2half2_rn(0.0f);
+            *(uint4*)&sk[kr][g * 16] = *(uint4*)w;
+            *(uint4*)&sk[kr][g * 16 + 8] = *(uint4*)(w + 4);
+        }
+        { // V 16 行反量化 (128 chunk 恰好一人一个)
+            int kr = tid >> 3, g = tid & 7;
+            __half2 w[8];
+            if (kr < tl) {
+                int slot = (t0 + i0 + kr) & rsm;
+                q8row16h(((const uint4*)(vq + ((uint64_t)slot * KV_H + kvh) * VHD))[g], vs[(uint64_t)slot * (KV_H * VHD / 32) + kvh * (VHD / 32) + (g >> 1)], w);
+            } else
+#pragma unroll
+                for (int p = 0; p < 8; p++) w[p] = __float2half2_rn(0.0f);
+            *(uint4*)&sv[kr][g * 16] = *(uint4*)w;
+            *(uint4*)&sv[kr][g * 16 + 8] = *(uint4*)(w + 4);
+        }
+        __syncthreads();
+        { // S 部分和: warp wp 负责 ksteps [wp*3, +3) (192/16 = 12)
+            float cS[2][4] = {};
+#pragma unroll
+            for (int g3 = 0; g3 < 3; g3++) {
+                int g = (wp * 3 + g3) * 16;
+                uint32_t a[4], b[4];
+                ldm4(a, &sq[lane & 15][g + (lane >> 4) * 8]);
+                ldm4(b, &sk[(lane & 7) + (lane >> 4) * 8][g + ((lane >> 3) & 1) * 8]);
+                mma16816(cS[0][0], cS[0][1], cS[0][2], cS[0][3], a[0], a[1], a[2], a[3], b[0], b[1]);
+                mma16816(cS[1][0], cS[1][1], cS[1][2], cS[1][3], a[0], a[1], a[2], a[3], b[2], b[3]);
+            }
+            int g = lane >> 2, t4 = lane & 3;
+#pragma unroll
+            for (int nt = 0; nt < 2; nt++) {
+                scc[wp][g * KB + nt * 8 + t4 * 2] = cS[nt][0];
+                scc[wp][g * KB + nt * 8 + t4 * 2 + 1] = cS[nt][1];
+                scc[wp][(g + 8) * KB + nt * 8 + t4 * 2] = cS[nt][2];
+                scc[wp][(g + 8) * KB + nt * 8 + t4 * 2 + 1] = cS[nt][3];
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < 16 * KB; i += 128) scc[0][i] = (scc[0][i] + scc[1][i] + scc[2][i] + scc[3][i]) * scale;
+        __syncthreads();
+        if (tid < 16) { // 每头在线 softmax: 更新 M/L, 写 P (tl 外为 0)
+            float mx = -1e30f;
+            for (int k2 = 0; k2 < tl; k2++) mx = fmaxf(mx, scc[0][tid * KB + k2]);
+            float nM = fmaxf(sM[tid], mx), f = expf(sM[tid] - nM), sum = 0;
+            for (int k2 = 0; k2 < KB; k2++) {
+                float p = k2 < tl ? expf(scc[0][tid * KB + k2] - nM) : 0.0f;
+                sp[tid][k2] = __float2half(p);
+                sum += p;
+            }
+            sF[tid] = f;
+            sL[tid] = sL[tid] * f + sum;
+            sM[tid] = nM;
+        }
+        __syncthreads();
+        { // O 重标 + PV: A = P [16h][16k], B = V (sv, ldmatrix 转置), 本 warp v 列 [wp*32, +32)
+            float f0 = sF[lane >> 2], f1 = sF[(lane >> 2) + 8];
+            uint32_t pa[4];
+            ldm4(pa, &sp[lane & 15][(lane >> 4) * 8]);
+#pragma unroll
+            for (int vt = 0; vt < 2; vt++) {
+                uint32_t b[4];
+                ldm4t(b, &sv[lane & 15][wp * 32 + vt * 16 + (lane >> 4) * 8]);
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    o[vt * 2][e] *= (e < 2 ? f0 : f1);
+                    o[vt * 2 + 1][e] *= (e < 2 ? f0 : f1);
+                }
+                mma16816(o[vt * 2][0], o[vt * 2][1], o[vt * 2][2], o[vt * 2][3], pa[0], pa[1], pa[2], pa[3], b[0], b[1]);
+                mma16816(o[vt * 2 + 1][0], o[vt * 2 + 1][1], o[vt * 2 + 1][2], o[vt * 2 + 1][3], pa[0], pa[1], pa[2], pa[3], b[2], b[3]);
+            }
+        }
+    }
+    __syncthreads();
+    int g = lane >> 2, t4 = lane & 3;
+    float inv0 = 1.0f / sL[g], inv1 = 1.0f / sL[g + 8];
+#pragma unroll
+    for (int nt = 0; nt < 4; nt++) { // o[头][v] -> ATT [t][16384] (头 h 的 v 在 h*128+d)
+        int col = wp * 32 + (nt >> 1) * 16 + (nt & 1) * 8 + t4 * 2;
+        *(half2*)(ATT + (uint64_t)t * 16384 + (uint64_t)(kvh * 16 + g) * VHD + col) = __floats2half2_rn(o[nt][0] * inv0, o[nt][1] * inv0);
+        *(half2*)(ATT + (uint64_t)t * 16384 + (uint64_t)(kvh * 16 + g + 8) * VHD + col) = __floats2half2_rn(o[nt][2] * inv1, o[nt][3] * inv1);
+    }
 }
 
 __global__ void __launch_bounds__(128) k_gemv_f32w_pf(const float* W, int k, int n, const __half* X, float* Y) { // grid (n/4, T): 路由批量

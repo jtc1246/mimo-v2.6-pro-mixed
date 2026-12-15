@@ -583,8 +583,10 @@ extern "C" __global__ __aicore__ void k_gemm_w2sp(GM_ADDR w, GM_ADDR tbl, GM_ADD
 
 namespace {
 
-constexpr int PF_T = 1024, PF_MC = 64, PF_NEXP = 384;
-constexpr uint64_t PF_XP = 48ull * 4 * 4096, PF_YG = (uint64_t)PF_MC * 512 * 4, PF_SCR = PF_XP + PF_YG; // 每核 x 打包区 + yg
+constexpr int PF_T = 4096, PF_MC = 64, PF_NEXP = 384;
+constexpr uint64_t PF_XP = 48ull * 4 * 4096, PF_YG = (uint64_t)PF_MC * 512 * 4;
+constexpr uint64_t PF_XS = 12ull * 4 * 512; // x per-32 子段和 fractal 池 [12 sp][M1][16m][16seg] half (b 项 mmad 的 A)
+constexpr uint64_t PF_SCR = PF_XP + PF_YG + PF_XS; // 每核 x 打包区 + yg + 子段和
 constexpr uint64_t PF_SPB_GU = 43008, PF_GUBLK = 12 * PF_SPB_GU, PF_SPB_DN = 21504;
 constexpr uint64_t PF_GU_B = 2 * PF_GUBLK, PF_EXPB = PF_GU_B + 8 * 3 * PF_SPB_DN; // 1548288 (与 npu.h EXP_BYTES 一致)
 // gu UB 布局 (NI=16, nfr=64): qbuf 2x43008 | ti 32K | t2 32K | se 32K | so 32K | sd 2K | mk/etl/hofl/tixl/wvl

@@ -45,7 +45,7 @@ const uint64_t LAYER_BYTES = (uint64_t)N_NPU_EXP * EXP_BYTES;
 const int KS_ = D_ / 128, XREP_B = D_ + 1024, XAUX_B = KS_ * 8 * 5 * 4, REPAUX_B = XREP_B + XAUX_B; // 7168 + 7680
 const int UP_XREP = 0, UP_XAUX = XREP_B, UP_TGU = REPAUX_B, UP_TDN = UP_TGU + 64, UP_WV = UP_TDN + 64, UP_TOTAL = UP_WV + 32;
 // prefill chunk 常量 (与 kernels_mimo_npu.cpp 的 PF_* 一致)
-const int PF_T = 1024, PF_MC = 64;
+const int PF_T = 4096, PF_MC = 64;
 const uint64_t PF_SCR = 48ull * 4 * 4096 + 64ull * 512 * 4; // 每核 x 打包区 + yg
 const int PF_ETAB_B = N_NPU_EXP * 2 * 4, PF_TIX_B = (PF_T * 8 + 8) * 4, PF_HOFF_B = N_NPU_EXP * 4;
 const int PF_META_B = PF_ETAB_B + 2 * PF_TIX_B + PF_HOFF_B; // [etab][tix][wrt][hoff]
@@ -445,6 +445,8 @@ PfPub G_pfl_slot[2]; // 按 gen 奇偶的发布参数槽 (host 最多领先在�
 std::atomic<uint64_t> G_pfl_gen{0}; // 已发布批数 (单调)
 std::atomic<uint64_t> G_pfl_done{0}; // 已完成 (批 x 芯) 累计数 (单调)
 std::atomic<uint64_t> G_pfx_done{0}; // 共享 pinned x 已就绪的最新 gen (芯 0 填, 其余芯等标志后 h2d)
+double G_pf_t[NCHIP][4] = {}; // 每芯相位累计秒: 0 等共享x+上传 1 入队 2 空poll (在飞等待) 3 y d2h; 批数 = G_pf_tn
+int G_pf_tn = 0;
 
 void pf_worker(int c) {
     ck(aclrtSetCurrentContext(G_chips[c].ctx), "pf ctx");
@@ -456,13 +458,18 @@ void pf_worker(int c) {
         if (np < 2 && G_pfl_gen.load(std::memory_order_acquire) > gen) {
             gen++;
             const PfPub& pb = G_pfl_slot[gen & 1];
+            double t0 = npu_now();
             if (c == 0) { // x 入共享 ACL pinned 只做一份; 槽位复用间隔 >= 2 批, join 纪律保证 h2d 已完成
                 memcpy(G_pfx_pin[gen & 1], pb.x, (uint64_t)pb.T * D_ * 2);
                 G_pfx_done.store(gen, std::memory_order_release);
             } else while (G_pfx_done.load(std::memory_order_acquire) < gen) {}
             pf_upload(c, (int)(gen & 1), G_pfx_pin[gen & 1], pb.T, pb.meta);
+            double t1 = npu_now();
             ch.seq++;
             pf_run_layer(c, pb.layer, pb.T, (int)(gen & 1), ch.seq);
+            G_pf_t[c][0] += t1 - t0;
+            G_pf_t[c][1] += npu_now() - t1;
+            if (c == 0) G_pf_tn++;
             pend[np].seq = ch.seq;
             pend[np].par = (int)(gen & 1);
             pend[np++].T = pb.T;
@@ -472,8 +479,13 @@ void pf_worker(int c) {
             if (!G_run.load(std::memory_order_relaxed)) worker_park(); // 有在飞批时不停靠
             continue;
         }
-        if (!poll_done(c, pend[0].seq)) continue;
+        double t2 = npu_now();
+        bool okp = poll_done(c, pend[0].seq);
+        G_pf_t[c][2] += npu_now() - t2;
+        if (!okp) continue;
+        double t3 = npu_now();
         ck(aclrtMemcpy(ch.pfy_pin, (uint64_t)pend[0].T * D_ * 2, ch.d_pfy16[pend[0].par], (uint64_t)pend[0].T * D_ * 2, ACL_MEMCPY_DEVICE_TO_HOST), "pf y d2h");
+        G_pf_t[c][3] += npu_now() - t3;
         G_pfl_done.fetch_add(1, std::memory_order_release);
         pend[0] = pend[1];
         np--;

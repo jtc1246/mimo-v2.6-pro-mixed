@@ -30,7 +30,7 @@ const int N_HEAD = 128, KV_H = 8, HD = 192, VHD = 128;
 const int QKV_N = 27136, O_K = 16384; // qkv 融合行数 (q 24576 | k 1536 | v 1024), o_proj k = 128*128
 const int FF_DENSE = 16384, FF_EXP = 2048, N_EXP = 384, TOPK = 8;
 const int WIN = 128; // SWA 窗口 (含当前 token)
-const int SWA_RS = 2048; // SWA 层 KV 环形槽数 (2 的幂; > 窗口, 预留 prefill chunk 余量)
+const int SWA_RS = 8192; // SWA 层 KV 环形槽数 (2 的幂; >= prefill chunk + 窗口, 否则 chunk 内晚 token 覆写早 token 窗口)
 const float EPS_LN = 1e-5f, VSCALE = 0.612f, ROUTE_SCALE = 1.0f;
 const float SCALE = 0.07216878364870322f; // 192^-0.5
 const float THETA_FULL = 1e7f, THETA_SWA = 1e4f;
@@ -76,6 +76,7 @@ float* P_ynpu_h = nullptr;
 int s_sel8[Npu::PF_T][TOPK];
 float s_w8[Npu::PF_T][TOPK];
 bool G_pf_pipe = true; // MIMO_PF_PIPE=0 退回串行 (单 chunk 在飞)
+bool G_attn_mma = true; // MIMO_ATTN_MMA=0 退回标量 prefill 注意力
 int G_prof_lv = 0; // MIMO_PROF=1 相位分解 (逐相位同步, 本身拖慢)
 double G_prof[8] = {}; // 相位累计秒: 0 attn+norm 1 route(含qx8/发布) 2 dense/回退专家 3 等npu 4 归约 5 lm_head
 int G_prof_n = 0;
@@ -83,7 +84,7 @@ double G_pfprof[8] = {}; // prefill 相位累计秒 (与 decode 分开): 0 gpu�
 int G_pfprof_n = 0; // 已累计的 (chunk, moe层) 数
 CUfunction F_gemv_q4k, F_gemv_q8, F_gemv_glu, F_gemv_q4k_sk, F_repack_q8, F_quant_q8, F_gemv_f32w, F_add_norm, F_copyf, F_flag, F_add;
 CUfunction F_embed, F_dq_q6k, F_rope, F_attn, F_attn_mrg, F_w2glu, F_w2down;
-CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_f32w_pf, F_silu_mul;
+CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_attn_pf_mma, F_f32w_pf, F_silu_mul;
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -340,7 +341,7 @@ void pf_front(const PfCtx& c, int L) {
     Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l, P_xh, D, EPS_LN);
     Cu::launch(F_gemm_q4k, gT, (QKV_N + 63) / 64, 128, G_qkvw + QKV_B * L, RB_D, D, QKV_N, P_xh, T, P_qkv);
     Cu::launch(F_rope_pf, 34, T, 128, P_qkv, p0, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm, QKV_N);
-    Cu::launch(F_attn_pf, KV_H, T, 128, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N);
+    Cu::launch(G_attn_mma ? F_attn_pf_mma : F_attn_pf, KV_H, T, 128, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N);
     Cu::launch(F_gemm_q4k, gT, D / 64, 128, G_ow + O_B * L, RB_O, O_K, D, P_att, T, P_aout);
     Cu::launch(F_add, 512, 1, 256, px, P_aout, T * D);
     Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l + (uint64_t)D * 4, P_xh2, D, EPS_LN);
@@ -455,6 +456,7 @@ void mimo_init(const char* dir, int gpu) {
     F_norm_only_pf = Cu::func("k_norm_only_pf");
     F_rope_pf = Cu::func("k_rope_qkv_pf");
     F_attn_pf = Cu::func("k_attn_pf");
+    F_attn_pf_mma = Cu::func("k_attn_pf_mma");
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
     F_silu_mul = Cu::func("k_silu_mul");
     if (getenv("MIMO_CTX")) G_ctx = atoi(getenv("MIMO_CTX"));
@@ -587,6 +589,7 @@ void mimo_init(const char* dir, int gpu) {
         Npu::start_workers();
         const int PT = Npu::PF_T; // prefill 缓冲 (仅 NPU 模式)
         G_pf_pipe = !getenv("MIMO_PF_PIPE") || atoi(getenv("MIMO_PF_PIPE")) != 0;
+        G_attn_mma = !getenv("MIMO_ATTN_MMA") || atoi(getenv("MIMO_ATTN_MMA")) != 0;
         P_toks = Cu::alloc((uint64_t)PT * 4);
         P_x[0] = Cu::alloc((uint64_t)PT * D * 4);
         P_x[1] = Cu::alloc((uint64_t)PT * D * 4);
@@ -633,7 +636,12 @@ void mimo_prefill(const int* toks, int n, float* out_logits) {
         lastT = T2 ? T2 : T1;
         lastbi = T2 ? 1 : 0;
     }
-    if (G_prof_lv && G_pfprof_n) fprintf(stderr, "ℹ️ pf prof(每 moe 层 ms): gpu前段 %.1f 路由 %.1f 等npu %.1f 归约 %.1f (%d 层批)\n", G_pfprof[0] / G_pfprof_n * 1e3, G_pfprof[1] / G_pfprof_n * 1e3, G_pfprof[3] / G_pfprof_n * 1e3, G_pfprof[4] / G_pfprof_n * 1e3, G_pfprof_n);
+    if (G_prof_lv && G_pfprof_n) {
+        fprintf(stderr, "ℹ️ pf prof(每 moe 层 ms): gpu前段 %.1f 路由 %.1f 等npu %.1f 归约 %.1f (%d 层批)\n", G_pfprof[0] / G_pfprof_n * 1e3, G_pfprof[1] / G_pfprof_n * 1e3, G_pfprof[3] / G_pfprof_n * 1e3, G_pfprof[4] / G_pfprof_n * 1e3, G_pfprof_n);
+        if (Npu::G_pf_tn) fprintf(stderr, "ℹ️ pf worker(每批 ms, 芯0/芯7): 上传 %.1f/%.1f 入队 %.1f/%.1f 空poll %.1f/%.1f y回读 %.1f/%.1f\n",
+            Npu::G_pf_t[0][0] / Npu::G_pf_tn * 1e3, Npu::G_pf_t[7][0] / Npu::G_pf_tn * 1e3, Npu::G_pf_t[0][1] / Npu::G_pf_tn * 1e3, Npu::G_pf_t[7][1] / Npu::G_pf_tn * 1e3,
+            Npu::G_pf_t[0][2] / Npu::G_pf_tn * 1e3, Npu::G_pf_t[7][2] / Npu::G_pf_tn * 1e3, Npu::G_pf_t[0][3] / Npu::G_pf_tn * 1e3, Npu::G_pf_t[7][3] / Npu::G_pf_tn * 1e3);
+    }
     if (!out_logits) { Cu::sync(); return; }
     Cu::launch(F_norm_only_pf, 1, 1, 1024, P_x[lastbi] + (uint64_t)(lastT - 1) * D * 4, G_mnorm, G_xh, D, EPS_LN);
     Cu::launch(F_gemv_q8, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
