@@ -77,6 +77,7 @@ int s_sel8[Npu::PF_T][TOPK];
 float s_w8[Npu::PF_T][TOPK];
 bool G_pf_pipe = true; // MIMO_PF_PIPE=0 退回串行 (单 chunk 在飞)
 bool G_attn_mma = true; // MIMO_ATTN_MMA=0 退回标量 prefill 注意力
+int G_pf_abl = 0; // MIMO_PF_ABL 相位跳过掩码 (prefill 注意力 kernel 诊断用, 每次 mimo_prefill 重读; 32 = 整个不发射)
 int G_dec_attn = 1; // MIMO_DEC_ATTN: 1=mma (默认, q/P 过 f16 = 业界精度标准, 用户批准) 0=原 f32 标量 (对照)
 int G_prof_lv = 0; // MIMO_PROF=1 相位分解 (逐相位同步, 本身拖慢)
 double G_prof[8] = {}; // 相位累计秒: 0 attn+norm 1 route(含qx8/发布) 2 dense/回退专家 3 等npu 4 归约 5 lm_head
@@ -342,7 +343,7 @@ void pf_front(const PfCtx& c, int L) {
     Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l, P_xh, D, EPS_LN);
     Cu::launch(F_gemm_q4k, gT, (QKV_N + 63) / 64, 128, G_qkvw + QKV_B * L, RB_D, D, QKV_N, P_xh, T, P_qkv);
     Cu::launch(F_rope_pf, 34, T, 128, P_qkv, p0, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm, QKV_N);
-    if (G_attn_mma) Cu::launch_sm(F_attn_pf_mma, KV_H, (unsigned)((T + 7) / 8), 256, 77824, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N, T);
+    if (G_attn_mma) { if (!(G_pf_abl & 32)) Cu::launch_sm(F_attn_pf_mma, (unsigned)((T + 7) / 8), KV_H, 256, 78336, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N, T, G_pf_abl); }
     else Cu::launch(F_attn_pf, KV_H, T, 128, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N);
     Cu::launch(F_gemm_q4k, gT, D / 64, 128, G_ow + O_B * L, RB_O, O_K, D, P_att, T, P_aout);
     Cu::launch(F_add, 512, 1, 256, px, P_aout, T * D);
@@ -459,7 +460,7 @@ void mimo_init(const char* dir, int gpu) {
     F_rope_pf = Cu::func("k_rope_qkv_pf");
     F_attn_pf = Cu::func("k_attn_pf");
     F_attn_pf_mma = Cu::func("k_attn_pf_mma");
-    Cu::set_smem(F_attn_pf_mma, 77824); // 动态 smem (kernels.cu PFA_SMEM)
+    Cu::set_smem(F_attn_pf_mma, 78336); // 动态 smem (kernels.cu PFA_SMEM)
     F_attn_dec_mma = Cu::func("k_attn_dec_mma");
     G_dec_attn = getenv("MIMO_DEC_ATTN") ? atoi(getenv("MIMO_DEC_ATTN")) : 1;
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
@@ -631,6 +632,7 @@ int mimo_pos() { return G_pos; }
 void mimo_prefill(const int* toks, int n, float* out_logits) {
     Cu::use();
     if (!Npu::G_npu_on) { fprintf(stderr, "❌ mimo_prefill 需要 NPU 模式\n"); _Exit(1); }
+    G_pf_abl = getenv("MIMO_PF_ABL") ? atoi(getenv("MIMO_PF_ABL")) : 0;
     if (G_pos + n > G_ctx) { fprintf(stderr, "❌ 超出 KV 容量 %d (MIMO_CTX 可调)\n", G_ctx); _Exit(1); }
     int done = 0, lastT = 0, lastbi = 0;
     while (done < n) {

@@ -811,8 +811,9 @@ __global__ void __launch_bounds__(128) k_attn_pf(const uint8_t* kq, const __half
 // 因果/窗口按 query 不同: key tile 取 8 个 query 的并集范围, 每 warp 按自己的 [lo, pos] 掩码; 精度 = f16 进 tensor core (业界标准, 用户定)
 constexpr int PFA_NQ = 8, PFA_KB = 16, PFA_SK = HD + 8, PFA_SV = VHD + 8;
 constexpr uint32_t PFA_K = PFA_NQ * 16 * PFA_SK * 2, PFA_V = PFA_K + PFA_KB * PFA_SK * 2, PFA_SC = PFA_V + PFA_KB * PFA_SV * 2;
-constexpr uint32_t PFA_P = PFA_SC + PFA_NQ * 256 * 4, PFA_ML = PFA_P + PFA_NQ * 16 * (PFA_KB + 8) * 2, PFA_SMEM = PFA_ML + PFA_NQ * 16 * 12; // = 77824
-__global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs, const float* QKV, int pos0, float scale, int win, int rsm, const float* sink, __half* ATT, int qkvn, int T) {
+constexpr int PFA_SCW = PFA_KB + 1; // scc 行距 17 (与 32 bank 互素, 否则 16 lane 读挤 2 个 bank 8-way 冲突)
+constexpr uint32_t PFA_P = PFA_SC + PFA_NQ * 16 * PFA_SCW * 4, PFA_ML = PFA_P + PFA_NQ * 16 * (PFA_KB + 8) * 2, PFA_SMEM = PFA_ML + PFA_NQ * 16 * 12; // = 78336
+__global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs, const float* QKV, int pos0, float scale, int win, int rsm, const float* sink, __half* ATT, int qkvn, int T, int abl) { // abl 相位跳过掩码 (生产恒 0): 1 K反量化GM读 2 V同 4 S mma 8 softmax 16 PV mma
     extern __shared__ __align__(16) uint8_t pfsm[];
     __half (*sq)[PFA_SK] = (__half(*)[PFA_SK])pfsm; // [8q*16头][192]
     __half (*sk)[PFA_SK] = (__half(*)[PFA_SK])(pfsm + PFA_K);
@@ -822,8 +823,8 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
     float* sM = (float*)(pfsm + PFA_ML);
     float* sL = sM + PFA_NQ * 16;
     float* sF = sL + PFA_NQ * 16;
-    int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, kvh = blockIdx.x;
-    int tbase = blockIdx.y * PFA_NQ, tq = tbase + wp; // 本 warp 的 query token
+    int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, kvh = blockIdx.y; // grid (qtile, kvh): 同 kvh 的 block 连续发射, 并发共享同一份 KV 流 (L2 复用, 深 ctx 是 DRAM bound)
+    int tbase = blockIdx.x * PFA_NQ, tq = tbase + wp; // 本 warp 的 query token
     bool live = tq < T;
     int pos = pos0 + (live ? tq : 0), n = pos + 1;
     int lo = (win && n > win) ? n - win : 0; // 本 warp 的 key 下界
@@ -835,8 +836,9 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
         int r = i / HD, q = r >> 4;
         sq[r][i % HD] = tbase + q < T ? __float2half(QKV[(uint64_t)(tbase + q) * qkvn + (uint64_t)(kvh * 16) * HD + (r & 15) * HD + i % HD]) : __float2half(0.0f);
     }
+    float lscale = scale * 1.4426950408889634f; // log2(e): softmax 走 log2 域 + exp2f (单条 SFU, expf 是 48% 的相位瓶颈)
     if (tid < PFA_NQ * 16) {
-        sM[tid] = sink ? sink[kvh * 16 + (tid & 15)] : -1e30f;
+        sM[tid] = sink ? sink[kvh * 16 + (tid & 15)] * 1.4426950408889634f : -1e30f;
         sL[tid] = sink ? 1.0f : 0.0f;
     }
     float o[16][4] = {}; // 本 warp [16 头][128 v] 的 PV 累加器 (8 vt x 2 ntile)
@@ -846,7 +848,7 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
         for (int i = tid; i < PFA_KB * (HD / 16); i += 256) { // K 16 行反量化 f16 (并集外清零)
             int kr = i / (HD / 16), g = i % (HD / 16);
             __half2 w[8];
-            if (kr < tl) {
+            if (kr < tl && !(abl & 1)) {
                 int slot = (lo0 + i0 + kr) & rsm;
                 q8row16h(((const uint4*)(kq + ((uint64_t)slot * KV_H + kvh) * HD))[g], ks[(uint64_t)slot * (KV_H * HD / 32) + kvh * (HD / 32) + (g >> 1)], w);
             } else
@@ -858,7 +860,7 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
         for (int i = tid; i < PFA_KB * (VHD / 16); i += 256) { // V 16 行反量化
             int kr = i / (VHD / 16), g = i % (VHD / 16);
             __half2 w[8];
-            if (kr < tl) {
+            if (kr < tl && !(abl & 2)) {
                 int slot = (lo0 + i0 + kr) & rsm;
                 q8row16h(((const uint4*)(vq + ((uint64_t)slot * KV_H + kvh) * VHD))[g], vs[(uint64_t)slot * (KV_H * VHD / 32) + kvh * (VHD / 32) + (g >> 1)], w);
             } else
@@ -871,7 +873,7 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
         { // S: 本 warp 的 16 头 x 16 key (12 ksteps 全自己做)
             float cS[2][4] = {};
 #pragma unroll
-            for (int g1 = 0; g1 < HD / 16; g1++) {
+            for (int g1 = 0; g1 < (abl & 4 ? 0 : HD / 16); g1++) {
                 int g = g1 * 16;
                 uint32_t a[4], b[4];
                 ldm4(a, &sq[wp * 16 + (lane & 15)][g + (lane >> 4) * 8]);
@@ -882,24 +884,24 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
             int g = lane >> 2, t4 = lane & 3;
 #pragma unroll
             for (int nt = 0; nt < 2; nt++) {
-                scc[wp * 256 + g * PFA_KB + nt * 8 + t4 * 2] = cS[nt][0];
-                scc[wp * 256 + g * PFA_KB + nt * 8 + t4 * 2 + 1] = cS[nt][1];
-                scc[wp * 256 + (g + 8) * PFA_KB + nt * 8 + t4 * 2] = cS[nt][2];
-                scc[wp * 256 + (g + 8) * PFA_KB + nt * 8 + t4 * 2 + 1] = cS[nt][3];
+                scc[(wp * 16 + g) * PFA_SCW + nt * 8 + t4 * 2] = cS[nt][0];
+                scc[(wp * 16 + g) * PFA_SCW + nt * 8 + t4 * 2 + 1] = cS[nt][1];
+                scc[(wp * 16 + g + 8) * PFA_SCW + nt * 8 + t4 * 2] = cS[nt][2];
+                scc[(wp * 16 + g + 8) * PFA_SCW + nt * 8 + t4 * 2 + 1] = cS[nt][3];
             }
         }
         __syncwarp();
-        if (lane < 16) { // 本 warp 16 头在线 softmax (key 掩码: [lo, pos] 交 tile)
+        if (lane < 16 && !(abl & 8)) { // 本 warp 16 头在线 softmax (key 掩码: [lo, pos] 交 tile)
             int r = wp * 16 + lane;
             int k0 = lo > lo0 + i0 ? lo - (lo0 + i0) : 0; // 本 query 有效 key 在 tile 内的 [k0, k1)
             int k1 = pos + 1 - (lo0 + i0);
             if (k1 > tl) k1 = tl;
             if (!live) k1 = 0;
             float mx = -1e30f;
-            for (int k2 = k0; k2 < k1; k2++) mx = fmaxf(mx, scc[wp * 256 + lane * PFA_KB + k2] * scale);
-            float nM = fmaxf(sM[r], mx), f = expf(sM[r] - nM), sum = 0;
+            for (int k2 = k0; k2 < k1; k2++) mx = fmaxf(mx, scc[(wp * 16 + lane) * PFA_SCW + k2] * lscale);
+            float nM = fmaxf(sM[r], mx), f = exp2f(sM[r] - nM), sum = 0;
             for (int k2 = 0; k2 < PFA_KB; k2++) {
-                float p = (k2 >= k0 && k2 < k1) ? expf(scc[wp * 256 + lane * PFA_KB + k2] * scale - nM) : 0.0f;
+                float p = (k2 >= k0 && k2 < k1) ? exp2f(scc[(wp * 16 + lane) * PFA_SCW + k2] * lscale - nM) : 0.0f;
                 sp[r][k2] = __float2half(p);
                 sum += p;
             }
@@ -913,7 +915,7 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
             uint32_t pa[4];
             ldm4(pa, &sp[wp * 16 + (lane & 15)][(lane >> 4) * 8]);
 #pragma unroll
-            for (int vt = 0; vt < 8; vt++) {
+            for (int vt = 0; vt < (abl & 16 ? 0 : 8); vt++) {
                 uint32_t b[4];
                 ldm4t(b, &sv[lane & 15][vt * 16 + (lane >> 4) * 8]);
 #pragma unroll
