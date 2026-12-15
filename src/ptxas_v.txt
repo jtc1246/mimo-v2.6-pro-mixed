@@ -1,0 +1,166 @@
+nvcc warning : incompatible redefinition for option 'compiler-bindir', the last value of this option was used
+kernels.cu(8): warning #177-D: variable "<unnamed>::ROPE_D" was declared but never referenced
+  constexpr int N_HEAD = 128, KV_H = 8, HD = 192, VHD = 128, ROPE_D = 64;
+                                                             ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+kernels.cu(12): warning #177-D: function "<unnamed>::bf2f" was declared but never referenced
+  __attribute__((device)) __inline__ __attribute__((always_inline)) float bf2f(uint16_t b) {
+                                                                          ^
+
+kernels.cu(846): warning #177-D: variable "<unnamed>::PFA_SMEM" was declared but never referenced
+  constexpr uint32_t PFA_K = PFA_NQ * 16 * PFA_SK * 2, PFA_V = PFA_K + 2 * PFA_KB * PFA_SK * 2, PFA_SMEM = PFA_V + 2 * PFA_KB * PFA_SV * 2;
+                                                                                                ^
+
+ptxas info    : 24 bytes gmem
+ptxas info    : Compiling entry function 'k_half2float' for 'sm_120'
+ptxas info    : Function properties for k_half2float
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compile time = 2.144 ms
+ptxas info    : Compiling entry function 'k_silu_mul' for 'sm_120'
+ptxas info    : Function properties for k_silu_mul
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 22 registers, used 0 barriers
+ptxas info    : Compile time = 5.175 ms
+ptxas info    : Compiling entry function 'k_gemv_f32w_pf' for 'sm_120'
+ptxas info    : Function properties for k_gemv_f32w_pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, used 0 barriers
+ptxas info    : Compile time = 5.137 ms
+ptxas info    : Compiling entry function 'k_attn_pf_mma' for 'sm_120'
+ptxas info    : Function properties for k_attn_pf_mma
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 121 registers, used 1 barriers
+ptxas info    : Compile time = 43.465 ms
+ptxas info    : Compiling entry function 'k_attn_pf' for 'sm_120'
+ptxas info    : Function properties for k_attn_pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 127 registers, used 1 barriers, 20672 bytes smem
+ptxas info    : Compile time = 44.388 ms
+ptxas info    : Compiling entry function 'k_rope_qkv_pf' for 'sm_120'
+ptxas info    : Function properties for k_rope_qkv_pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 1 barriers
+ptxas info    : Compile time = 28.511 ms
+ptxas info    : Compiling entry function 'k_norm_only_pf' for 'sm_120'
+ptxas info    : Function properties for k_norm_only_pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 41 registers, used 1 barriers, 128 bytes smem
+ptxas info    : Compile time = 15.399 ms
+ptxas info    : Compiling entry function 'k_addnorm_pf' for 'sm_120'
+ptxas info    : Function properties for k_addnorm_pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 26 registers, used 1 barriers, 128 bytes smem
+ptxas info    : Compile time = 15.745 ms
+ptxas info    : Compiling entry function 'k_embed_pf' for 'sm_120'
+ptxas info    : Function properties for k_embed_pf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 5.673 ms
+ptxas info    : Compiling entry function 'k_gemm_q4k_h' for 'sm_120'
+ptxas info    : Function properties for k_gemm_q4k_h
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 88 registers, used 1 barriers, 18432 bytes smem
+ptxas info    : Compile time = 21.508 ms
+ptxas info    : Compiling entry function 'k_gemm_q4k' for 'sm_120'
+ptxas info    : Function properties for k_gemm_q4k
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 88 registers, used 1 barriers, 18432 bytes smem
+ptxas info    : Compile time = 20.688 ms
+ptxas info    : Compiling entry function 'k_gemv_w2down' for 'sm_120'
+ptxas info    : Function properties for k_gemv_w2down
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers
+ptxas info    : Compile time = 6.897 ms
+ptxas info    : Compiling entry function 'k_gemv_w2glu' for 'sm_120'
+ptxas info    : Function properties for k_gemv_w2glu
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 16.051 ms
+ptxas info    : Compiling entry function 'k_attn_mrg' for 'sm_120'
+ptxas info    : Function properties for k_attn_mrg
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 39 registers, used 0 barriers
+ptxas info    : Compile time = 13.127 ms
+ptxas info    : Compiling entry function 'k_attn_dec_mma' for 'sm_120'
+ptxas info    : Function properties for k_attn_dec_mma
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 96 registers, used 1 barriers, 22464 bytes smem
+ptxas info    : Compile time = 28.856 ms
+ptxas info    : Compiling entry function 'k_attn_dec' for 'sm_120'
+ptxas info    : Function properties for k_attn_dec
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 126 registers, used 1 barriers, 20672 bytes smem
+ptxas info    : Compile time = 31.133 ms
+ptxas info    : Compiling entry function 'k_rope_qkv' for 'sm_120'
+ptxas info    : Function properties for k_rope_qkv
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 1 barriers
+ptxas info    : Compile time = 28.533 ms
+ptxas info    : Compiling entry function 'k_dq_q6k_f16' for 'sm_120'
+ptxas info    : Function properties for k_dq_q6k_f16
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 5.525 ms
+ptxas info    : Compiling entry function 'k_embed_q4k' for 'sm_120'
+ptxas info    : Function properties for k_embed_q4k
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers
+ptxas info    : Compile time = 5.258 ms
+ptxas info    : Compiling entry function 'k_add' for 'sm_120'
+ptxas info    : Function properties for k_add
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 16 registers, used 0 barriers
+ptxas info    : Compile time = 1.216 ms
+ptxas info    : Compiling entry function 'k_flag' for 'sm_120'
+ptxas info    : Function properties for k_flag
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 8 registers, used 0 barriers
+ptxas info    : Compile time = 0.572 ms
+ptxas info    : Compiling entry function 'k_copyf' for 'sm_120'
+ptxas info    : Function properties for k_copyf
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 14 registers, used 0 barriers
+ptxas info    : Compile time = 1.120 ms
+ptxas info    : Compiling entry function 'k_add_norm' for 'sm_120'
+ptxas info    : Function properties for k_add_norm
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 48 registers, used 1 barriers, 128 bytes smem
+ptxas info    : Compile time = 40.404 ms
+ptxas info    : Compiling entry function 'k_gemv_f32w' for 'sm_120'
+ptxas info    : Function properties for k_gemv_f32w
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 38 registers, used 0 barriers
+ptxas info    : Compile time = 5.907 ms
+ptxas info    : Compiling entry function 'k_quant_q8_0' for 'sm_120'
+ptxas info    : Function properties for k_quant_q8_0
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 19 registers, used 0 barriers
+ptxas info    : Compile time = 6.486 ms
+ptxas info    : Compiling entry function 'k_repack_q8' for 'sm_120'
+ptxas info    : Function properties for k_repack_q8
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 21 registers, used 1 barriers
+ptxas info    : Compile time = 6.189 ms
+ptxas info    : Compiling entry function 'k_gemv2_q4k_sk' for 'sm_120'
+ptxas info    : Function properties for k_gemv2_q4k_sk
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 56 registers, used 1 barriers, 16 bytes smem
+ptxas info    : Compile time = 14.026 ms
+ptxas info    : Compiling entry function 'k_gemv2_glu' for 'sm_120'
+ptxas info    : Function properties for k_gemv2_glu
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 56 registers, used 0 barriers
+ptxas info    : Compile time = 29.946 ms
+ptxas info    : Compiling entry function 'k_gemv2_q8' for 'sm_120'
+ptxas info    : Function properties for k_gemv2_q8
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 55 registers, used 0 barriers
+ptxas info    : Compile time = 10.199 ms
+ptxas info    : Compiling entry function 'k_gemv2_q4k' for 'sm_120'
+ptxas info    : Function properties for k_gemv2_q4k
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 56 registers, used 0 barriers
+ptxas info    : Compile time = 13.077 ms

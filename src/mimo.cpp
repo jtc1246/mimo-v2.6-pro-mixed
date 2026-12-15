@@ -343,7 +343,7 @@ void pf_front(const PfCtx& c, int L) {
     Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l, P_xh, D, EPS_LN);
     Cu::launch(F_gemm_q4k, gT, (QKV_N + 63) / 64, 128, G_qkvw + QKV_B * L, RB_D, D, QKV_N, P_xh, T, P_qkv);
     Cu::launch(F_rope_pf, 34, T, 128, P_qkv, p0, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm, QKV_N);
-    if (G_attn_mma) { if (!(G_pf_abl & 32)) Cu::launch_sm(F_attn_pf_mma, (unsigned)((T + 7) / 8), KV_H, 256, 89088, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N, T, G_pf_abl); }
+    if (G_attn_mma) { if (!(G_pf_abl & 32)) Cu::launch_sm(F_attn_pf_mma, (unsigned)((T + 7) / 8), KV_H, 256, 72704, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N, T, G_pf_abl); }
     else Cu::launch(F_attn_pf, KV_H, T, 128, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N);
     Cu::launch(F_gemm_q4k, gT, D / 64, 128, G_ow + O_B * L, RB_O, O_K, D, P_att, T, P_aout);
     Cu::launch(F_add, 512, 1, 256, px, P_aout, T * D);
@@ -460,7 +460,7 @@ void mimo_init(const char* dir, int gpu) {
     F_rope_pf = Cu::func("k_rope_qkv_pf");
     F_attn_pf = Cu::func("k_attn_pf");
     F_attn_pf_mma = Cu::func("k_attn_pf_mma");
-    Cu::set_smem(F_attn_pf_mma, 89088); // 动态 smem (kernels.cu PFA_SMEM)
+    Cu::set_smem(F_attn_pf_mma, 72704); // 动态 smem (kernels.cu PFA_SMEM)
     F_attn_dec_mma = Cu::func("k_attn_dec_mma");
     G_dec_attn = getenv("MIMO_DEC_ATTN") ? atoi(getenv("MIMO_DEC_ATTN")) : 1;
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
