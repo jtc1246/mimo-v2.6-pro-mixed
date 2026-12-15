@@ -49,7 +49,11 @@ def step_dbg2(token):  # (resid [71][D], aout [70][D], fout [70][D])
     _lib.mimo_step_dbg2(token, r.ctypes.data_as(fp), a.ctypes.data_as(fp), f.ctypes.data_as(fp))
     return r, a, f
 
-def prefill(tokens, want_logits=True):  # 批量吃进 prompt (chunk<=1024), 返回最后一个 token 的 logits
+def setpos(p):  # dbg: 深 ctx 速度测量 (直接跳 pos, KV 为零值)
+    _lib.mimo_dbg_setpos.argtypes = [ctypes.c_int]
+    _lib.mimo_dbg_setpos(p)
+
+def prefill(tokens, want_logits=True):  # 批量吃进 prompt (chunk<=4096), 返回最后一个 token 的 logits
     _lib.mimo_prefill.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
     arr = (ctypes.c_int * len(tokens))(*tokens)
     if not want_logits:

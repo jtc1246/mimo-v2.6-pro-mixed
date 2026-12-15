@@ -77,6 +77,7 @@ int s_sel8[Npu::PF_T][TOPK];
 float s_w8[Npu::PF_T][TOPK];
 bool G_pf_pipe = true; // MIMO_PF_PIPE=0 退回串行 (单 chunk 在飞)
 bool G_attn_mma = true; // MIMO_ATTN_MMA=0 退回标量 prefill 注意力
+int G_dec_attn = 1; // MIMO_DEC_ATTN: 1=mma (默认, q/P 过 f16 = 业界精度标准, 用户批准) 0=原 f32 标量 (对照)
 int G_prof_lv = 0; // MIMO_PROF=1 相位分解 (逐相位同步, 本身拖慢)
 double G_prof[8] = {}; // 相位累计秒: 0 attn+norm 1 route(含qx8/发布) 2 dense/回退专家 3 等npu 4 归约 5 lm_head
 int G_prof_n = 0;
@@ -84,7 +85,7 @@ double G_pfprof[8] = {}; // prefill 相位累计秒 (与 decode 分开): 0 gpu�
 int G_pfprof_n = 0; // 已累计的 (chunk, moe层) 数
 CUfunction F_gemv_q4k, F_gemv_q8, F_gemv_glu, F_gemv_q4k_sk, F_repack_q8, F_quant_q8, F_gemv_f32w, F_add_norm, F_copyf, F_flag, F_add;
 CUfunction F_embed, F_dq_q6k, F_rope, F_attn, F_attn_mrg, F_w2glu, F_w2down;
-CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_attn_pf_mma, F_f32w_pf, F_silu_mul;
+CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_attn_pf_mma, F_attn_dec_mma, F_f32w_pf, F_silu_mul;
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -222,7 +223,7 @@ void attention(int L) {
     CUdeviceptr vs_l = G_vs + G_kvoff[L] * (KV_H * VHD / 32) * 2;
     Cu::launch(F_gemv_q4k, (QKV_N + 1) / 2, 1, 64, G_qkvw + QKV_B * L, RB_D, D, QKV_N, G_xh, G_qkv);
     Cu::launch(F_rope, 34, 1, 128, G_qkv, G_dyn, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm);
-    Cu::launch(F_attn, KV_H, 16, 128, kq_l, ks_l, vq_l, vs_l, G_qkv, G_dyn, SCALE, swa ? WIN : 0, rsm, G_po, G_pml);
+    Cu::launch(G_dec_attn ? F_attn_dec_mma : F_attn, KV_H, 64, 128, kq_l, ks_l, vq_l, vs_l, G_qkv, G_dyn, SCALE, swa ? WIN : 0, rsm, G_po, G_pml); // 段数与 kernels.cu NSEG 一致
     Cu::launch(F_attn_mrg, N_HEAD, 1, 128, G_po, G_pml, G_dyn, swa ? WIN : 0, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, G_att16);
     Cu::launch(F_gemv_q4k_sk, D, 1, 128, G_ow + O_B * L, RB_O, O_K, D, G_att16, G_aout);
 }
@@ -341,7 +342,8 @@ void pf_front(const PfCtx& c, int L) {
     Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l, P_xh, D, EPS_LN);
     Cu::launch(F_gemm_q4k, gT, (QKV_N + 63) / 64, 128, G_qkvw + QKV_B * L, RB_D, D, QKV_N, P_xh, T, P_qkv);
     Cu::launch(F_rope_pf, 34, T, 128, P_qkv, p0, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm, QKV_N);
-    Cu::launch(G_attn_mma ? F_attn_pf_mma : F_attn_pf, KV_H, T, 128, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N);
+    if (G_attn_mma) Cu::launch_sm(F_attn_pf_mma, KV_H, (unsigned)((T + 7) / 8), 256, 77824, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N, T);
+    else Cu::launch(F_attn_pf, KV_H, T, 128, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N);
     Cu::launch(F_gemm_q4k, gT, D / 64, 128, G_ow + O_B * L, RB_O, O_K, D, P_att, T, P_aout);
     Cu::launch(F_add, 512, 1, 256, px, P_aout, T * D);
     Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l + (uint64_t)D * 4, P_xh2, D, EPS_LN);
@@ -457,6 +459,9 @@ void mimo_init(const char* dir, int gpu) {
     F_rope_pf = Cu::func("k_rope_qkv_pf");
     F_attn_pf = Cu::func("k_attn_pf");
     F_attn_pf_mma = Cu::func("k_attn_pf_mma");
+    Cu::set_smem(F_attn_pf_mma, 77824); // 动态 smem (kernels.cu PFA_SMEM)
+    F_attn_dec_mma = Cu::func("k_attn_dec_mma");
+    G_dec_attn = getenv("MIMO_DEC_ATTN") ? atoi(getenv("MIMO_DEC_ATTN")) : 1;
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
     F_silu_mul = Cu::func("k_silu_mul");
     if (getenv("MIMO_CTX")) G_ctx = atoi(getenv("MIMO_CTX"));
@@ -568,8 +573,8 @@ void mimo_init(const char* dir, int gpu) {
     G_fout = Cu::alloc(D * 4);
     G_h16 = Cu::alloc(FF_DENSE * 2);
     G_logits = Cu::alloc((uint64_t)VOCAB * 4);
-    G_po = Cu::alloc((uint64_t)16 * N_HEAD * VHD * 4);
-    G_pml = Cu::alloc((uint64_t)16 * N_HEAD * 8);
+    G_po = Cu::alloc((uint64_t)64 * N_HEAD * VHD * 4);
+    G_pml = Cu::alloc((uint64_t)64 * N_HEAD * 8);
     G_expd = Cu::alloc(TOPK * SLOT_B);
     G_dyn = Cu::alloc(16);
     G_dyn_h = (int32_t*)Cu::alloc_pinned(16);
@@ -647,6 +652,8 @@ void mimo_prefill(const int* toks, int n, float* out_logits) {
     Cu::launch(F_gemv_q8, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
     Cu::d2h(out_logits, G_logits, (uint64_t)VOCAB * 4);
 }
+
+void mimo_dbg_setpos(int pos) { G_pos = pos; } // dbg: 深 ctx 速度测量用 (KV 清零分配, 零值行的计算/访存路径与真实相同)
 
 // 前进一个 token; out_logits 非空时计算并返回 logits (VOCAB 个 f32)
 void mimo_step(int token, float* out_logits) {

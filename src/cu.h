@@ -77,6 +77,15 @@ template <class... A> void launch3(CUfunction f, unsigned gx, unsigned gy, unsig
     ck(cuLaunchKernel(f, gx, gy, gz, block, 1, 1, 0, G_stream, params, nullptr), "cuLaunchKernel3");
 }
 
+template <class... A> void launch_sm(CUfunction f, unsigned gx, unsigned gy, unsigned block, unsigned smem, A... args) { // 动态 smem 版 (>48KB 需先 set_smem)
+    void* params[] = {(void*)&args..., nullptr};
+    ck(cuLaunchKernel(f, gx, gy, 1, block, 1, 1, smem, G_stream, params, nullptr), "cuLaunchKernelSm");
+}
+
+void set_smem(CUfunction f, int bytes) { // func() 返回的是 CUkernel 句柄, 必须走 cuKernelSetAttribute
+    ck(cuKernelSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes, (CUkernel)f, G_dev), "cuKernelSetAttribute smem");
+}
+
 } // namespace Cu
 } // namespace
 
