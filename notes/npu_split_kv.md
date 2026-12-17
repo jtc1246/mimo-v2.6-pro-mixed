@@ -26,7 +26,7 @@
 | 项 | 实测 |
 |---|---|
 | 纯 DMA 顺序读 | 195-200 GB/s (大块); 24KB 块粒度 ~171 |
-| KV 注意力全链 (decode 形态, Q8_0, q 按头 A8 b8 QK + f16 PV) | **87 GB/s v1** (tests/npu_attn/attn_test; K 流+QK 185≈DMA 上限, softmax +20%, V 路径占 68%; 跨批流水未做, 目标 ~170) |
+| KV 注意力全链 (decode 形态, Q8_0, q 按头 A8 b8 QK + f16 PV) | **89.8 GB/s 快态 / ~77 慢态** (kvdec 流水化+vsc 折 P 后, tests/npu_attn/kvdec_test; v1 为 84.8/~75; **逐 run 双峰 ±12%, 14 次交替采样定量, 见 §10**; 原"目标 ~170"不可达: V 转置钉死在 V 管道 ~13µs/批, f16 PV 下向量侧上限 ~125) |
 | 注意力权重 W8 gemv (W8A16, 每行 scale) | **163.8 GB/s** = q4_K 折算 81.9/芯、8 芯 655 GB/s, **对理论 800 达成率 82%** (tests/npu_attn/w8_test; 消融: 纯 GM 流 171, 链路开销仅 4%) |
 | 每层同步回合 (现有 doorbell 全套) | ~52µs/层 (mimo FFN 实测); qwen 参考: BAR 纯往返 1.2µs, 回读 memcpy 调用 12-14µs/点 → 优化目标 ~10µs/层 |
 
@@ -55,7 +55,7 @@
 ## 6. 速度预测 (按实测拼装; T0 无, 统一拆分; 同步按现状 0.55ms/token 计)
 
 decode (tok/s):
-| 上下文 | 旧 | s=1/3 (v1) | s=36% (v1 配平) | s=1/2 (v1) | s=52% (KV 流水化后) |
+| 上下文 | 旧 | s=1/3 (v1) | s=36% (v1 配平) | s=1/2 (v1) | ~~s=52% (KV 流水化后)~~ 列作废 (~170 证伪) |
 |---|---|---|---|---|---|
 | 4096 | 37.6 | 36.9 (−1.8%) | 36.9 | 36.9 | 36.9 |
 | 64k | 35.8 | 35.7 | 35.8 | 35.3 | 36.0 |
@@ -75,16 +75,16 @@ prefill (tok/s; 新方案两个边界: 错层流水 保住/丢掉):
 硬结论:
 1. **浅 ctx decode 必付同步常数** (无阈值兜底): 按现状 55µs/层 是 4k 处 −1.8%, 盈亏平衡 ~75k; **同步压到 ~10µs/层 才能浅处打平 — 方案生死数**。
 2. **prefill 成败在错层流水**: 丢流水代价 (~4.6s/chunk) 在 256k 处造成净亏 −17%; NPU worker 里 FFN 与注意力切片交错调度是实现关键。
-3. 比例: v1 KV 速率 (87) 下 s≈1/3~36% 最优; KV kernel 流水化到 ~170 后换 s≈1/2。
+3. 比例: decode 最优 s 维持 ≈1/3~37% (s*=8×89.8/(8×89.8+1240)≈37%; 原"流水化到 ~170 后换 s≈1/2"作废, ~170 已证伪)。
 4. prefill 的 NPU 注意力是 cube 受限 (~230T fp16), 对比例偏好与 decode 相反; 预测表里它是最大的未实测项。
-   **[2026-12-17 修订]**: 存储归属 = 扫描归属 (无副本则两阶段无法各配比例), (T0,x,y) 一套伺候两头, 只能折中。好在 KV kernel 流水化 (87→~170) 后 decode 最优 s≈52% 与 prefill 最优 (带宽/算力比 ≈230/(144.5+230)≈61%) 靠拢, 折中 ~52-55% 两头损失都小 → **流水化是定比例的前置**。
+   **[2026-12-17 修订]**: 存储归属 = 扫描归属 (无副本则两阶段无法各配比例), (T0,x,y) 一套伺候两头, 只能折中。流水化实际只到快态 89.8, decode 最优停在 ≈37%, 与 prefill 最优 (带宽/算力比 ≈230/(144.5+230)≈61%) 拉不拢; decode 侧从 s=1/3 挪到 1/2 的实测代价 ~17% (43.05→50.58ms @960k), **折中比例待 Stage B prefill 实测后再定**。
 
 ## 7. 探针与状态 (全部未提交)
 
 | 探针 | 内容 | 状态 |
 |---|---|---|
 | tests/probe_bw.cu / probe_tc.cu (GPU) | 显存带宽 / TC 四精度峰值 | 已测, 结论固化 |
-| tests/npu_attn/attn_test | NPU decode 形态 KV 注意力全链 | 对拍全绿, 87 GB/s/芯; 待跨批流水 (目标 ~170) |
+| tests/npu_attn/attn_test → kvdec_test | NPU decode 形态 KV 注意力全链 | 对拍全绿, 流水化后快态 89.8 GB/s/芯 (~170 目标已证不可达) |
 | tests/npu_attn/w8_test | NPU W8A16 权重 gemv | 对拍 3.5e-7, 163.8 GB/s/芯 (82%) |
 | 端到端层探针 | publish → k/v 分发 + 注意力分片 + partial 回 + CPU 归并, 一层全程 | **未做, 下一步**; 首要回答: 每层回合能否 ~10µs |
 | prefill 形态 NPU 注意力 kernel (大 m) | cube 受限验证 | 未做 |
@@ -92,7 +92,7 @@ prefill (tok/s; 新方案两个边界: 错层流水 保住/丢掉):
 ## 8. 待办清单 (优先级序)
 
 1. 端到端单层探针 (同步 10µs/层 判生死) — **§9 权重分摊已给出真实回合分解: 固定开销 ~15µs/层 (达标), 但 poll 粒度 12-14µs + kernel 不被 GPU 遮盖是主要亏损来源**
-2. KV 注意力 kernel 跨批流水 (87 → ~170 GB/s/芯)
+2. ~~KV 注意力 kernel 跨批流水 (87 → ~170 GB/s/芯)~~ **已做, 收益远低于目标: 快态 84.8→89.8 (+6%); ~170 证伪 (V 转置只能在 V 管道, MTE3 gather 判死), 剩余路径见 §10 下一步**
 3. QK 的 q-A8 精度批准 或 f16 退路决策
 4. prefill 形态 NPU 注意力 kernel + 错层流水共存调度
 5. 全部通过后按最终实测重出 §6 表并定比例
@@ -101,11 +101,12 @@ prefill (tok/s; 新方案两个边界: 错层流水 保住/丢掉):
 
 **配置**: `MIMO_KV_T0` (纯 CUDA 分界位置) + `MIMO_KV_X`/`MIMO_KV_Y` (周期 x+8y, 每周期 GPU x 个位置、每芯 y 个), 默认全 0; 校验只看 ≥0 和显存, 任意合法组合可用 (全 NPU/巨周期/超 CTX 的 T0 等都实测过)。容量按公式精确到行 (kernel 批几何需要的 1024 对齐是唯一上浮), 启动全分配, 不足由分配点报错。q-A8 QK 用户已批准 (SCALE 折进 qsc); PV f16。
 
-- **实现**: NPU 侧 k_kvdec (attn 探针产品化: 8 kv 头循环 + 跨批在线 softmax rescale + 尾批 S 掩码 (cap 1024 对齐整批全读免部分读) + 当前行片上插入 (核 7, K 6x32B fractal 散写 + scale 32B RMW)) + k_kvmrg (芯内 8 核归并); 对拍 tests/npu_attn/kvdec_test 7 用例全绿, 77.8 GB/s/芯 (比简化探针 87 低 10%, 跨批流水仍待做); GPU 侧 rope 按归属写 (GPU Q8_0 紧凑槽 / NPU 行走 pinned staging + 回合搭车), attn_dec/mma 扫紧凑分片 (dyn[3]), mrg 可出未归一化 (o,M,L); CPU: q A8 打包下发 (49KB->25KB)、跨设备 9 方归并 (AVX)、归并结果直接喂 o 份额回合 (免 d2h); 全部走 CPU 残差流路径, 回合序 [aq][kv][o][ffn]。
+- **实现**: NPU 侧 k_kvdec (attn 探针产品化: 8 kv 头循环 + 跨批在线 softmax rescale + 尾批 S 掩码 (cap 1024 对齐整批全读免部分读) + 当前行片上插入 (核 7, K 6x32B fractal 散写 + scale 32B RMW)) + k_kvmrg (芯内 8 核归并); 对拍 tests/npu_attn/kvdec_test 7 用例全绿; GPU 侧 rope 按归属写 (GPU Q8_0 紧凑槽 / NPU 行走 pinned staging + 回合搭车), attn_dec/mma 扫紧凑分片 (dyn[3]), mrg 可出未归一化 (o,M,L); CPU: q A8 打包下发 (49KB->25KB)、跨设备 9 方归并 (AVX)、归并结果直接喂 o 份额回合 (免 d2h); 全部走 CPU 残差流路径, 回合序 [aq][kv][o][ffn]。
 - **调试坑 (本轮)**: ① NPU S 漏乘 attention scale (192^-0.5) — GPU 在 kernel 乘, NPU 得折进 qsc, 症状 = 生成连贯但 teacher-forced 掉到 80-85%; ② 两处 32B 对齐 (scale RMW staging / qpkt 行内 V 起点 1552→1568); ③ 跨步 src1 广播 (BinaryRepeatParams src1Rep=0 重读语义) 实测不可靠 → 倍增铺满替代; ④ kvmrg 的 ot 复用缺 V→MTE2 回执。
-- **实测 (对拍 test_gen 全过)**: 精度 96.7-98.3% (A8 QK 预期级, 五旋钮全开 98.3/96.7); **960k decode 46.7→42.8ms (+9.2%, v1 kernel 速率下最优 s≈1/4~1/3 与理论吻合; s=1/2 时 NPU 拖后腿 51.0ms 同样吻合)**; **浅 ctx (T0 内) 25.78ms 与基线同速 — T0 零成本实证**。
+- **实测 (对拍 test_gen 全过)**: 精度 96.7-98.3% (A8 QK 预期级, 五旋钮全开 98.3/96.7; 流水化+vsc 折 P 后复测 96.7/96.7 同级); **960k decode (流水化后同日同场景三连测): 基线 48.33 → s=1/3 43.05ms (+12.3%), s=1/2 50.58ms 仍拖后腿 — 最优 s 维持 ≈1/3~37%** (更早一轮曾测 46.7→42.8, 绝对值受双峰态漂移影响, 相对结论一致); **浅 ctx (T0 内) 25.78ms 与基线同速 — T0 零成本实证**。
 - **边界矩阵 (tests/kv_edge.py + test_gen, 全过)**: 跨 T0 逐 token 穿越 (T0=32/64) | T0=0 从头拆 | T0=1048576/1000000 纯 GPU | x=0 (超界全 NPU) | y=0 x>0 (惰性) | x=1048576 覆盖满 1M | y=131072 八芯恰满 1M (GPU 全局层 0 行 + setpos 900k 深扫, 芯间重度不均衡) | y=60000 大余数截断 (芯0 180k 行 4.67GB, 钳位分支 + 深扫) | 周期 9/19/24 不整除 | **y=1048576 单芯 27GB → 启动 aclrtMalloc 干净报错退出 (free 7.16GB)** | 五旋钮全开。
-- **下一步**: ① kernel 跨批流水 (77.8→~170, 最优 s 升到 ~1/2, 960k 预期 ~35ms); ② prefill 分摊 (k_kvpf 大 m cube kernel: FA2 式 Q-outer 128q×256k tile, Q A8 由 GPU rope_pf 产出 d2h 再广播 ~100MB/chunk, NPU partial (o,M,L) 10.7GB/chunk 回传 + seed 模式 GPU pf kernel 续扫, CPU 线程归并; 当前 prefill 越过 T0 直接报错); ③ kv 回合与权重份额回合合并摊薄固定开销。
+- **kvdec 流水化 + vsc 折 P (2026-12-17 已做, 对拍全绿)**: ① K/ksc/vscl 双缓跨扫描块预取 (L1 K 双 192K 槽, 预取在上一块 PV 相位发出) + 批尾/QK 事件化 (QK drain 后屏障必须 PIPE_ALL, PIPE_V 实测竞态翻车; 事件不平衡会 507014 挂死); ② **vsc 折进 P** (P'=P·vsc, pf Cast 后 Brcb-f16 16 道铺开 + 平面 Mul ~0.5µs/批), V 侧免去量化 → 重排从 Mul 换成免 scale 的跨步 Adds, 删掉 Brcb/vsl per-subbatch 加载; ③ 半批 (128 key) Cast 乒乓双缓。**收益 (14 次交替采样, 快态对快态): 84.8→89.8 GB/s/芯 (+6%)**。**测量陷阱: 逐 run 双峰 ±12%** (run 内稳定, 跨 run 落快/慢态, 疑 GM 分配落点; 之前记录的"77.8→87.0 (+12%)"是慢态基线对快态新版的夸大, 已作废)。**证伪**: ⓐ MTE3 gather 转分形 (固定 vb 的 key 行 L1 连续, 256×32B burst/拷) 实测 ~9 cycle/burst, 全 gather 比全向量重排慢 ~8%, 混合分工也亏 — **MTE3 做 32B 粒度 gather 判死**; ⓑ ~170 目标不可达: V 转置只能在 V 管道 (f16 [16][16] 分形化的 32B 交错本质), V 管道 ~21.5µs/批 (softmax 6 + cast 2 + 重排 13 + 折 P 0.5) 钉死上限 ~125。
+- **下一步**: ① prefill 分摊 (k_kvpf 大 m cube kernel: FA2 式 Q-outer 128q×256k tile, Q A8 由 GPU rope_pf 产出 d2h 再广播 ~100MB/chunk, NPU partial (o,M,L) 10.7GB/chunk 回传 + seed 模式 GPU pf kernel 续扫, CPU 线程归并; 当前 prefill 越过 T0 直接报错); ② kv 回合与权重份额回合合并摊薄固定开销; ③ (搁置, 需用户批准精度) int8 PV: P 折 vsc 后按 q 列 a8 量化, V 以 K 式 int8 分形直存 GM (插入仍 4×32B), 免 Cast 免重排, 理论 ~190; ④ (搁置) 批内串行开销 ~12µs/批 (QK drain PIPE_ALL + 批尾链 + softmax 折叠屏障) 的深度重构, UB 里 si32 与 vi 复用同区是跨批重叠的硬障碍。
 
 ## 9. 注意力权重分摊 (2026-12-17 已实现, 可配置, 默认关)
 
