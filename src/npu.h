@@ -32,9 +32,6 @@
 #include "aclrtlaunch_k_pf_down.h"
 #include "aclrtlaunch_k_w8agv.h"
 #include "aclrtlaunch_k_w8agv2.h"
-#include "aclrtlaunch_k_kvdec1.h"
-#include "aclrtlaunch_k_kvmrg1.h"
-#include "aclrtlaunch_k_kvpf1.h"
 #include "aclrtlaunch_k_kvdec.h"
 #include "aclrtlaunch_k_kvmrg.h"
 
@@ -133,10 +130,7 @@ struct Chip {
     float* oy_pin = nullptr; // o partial 回收 (pinned, [D_] f32)
     void *d_kvk = nullptr, *d_kvks = nullptr, *d_kvv = nullptr, *d_kvvs = nullptr; // split-KV 分片 [10 全注意力层][8 头][cap] (K fractal 序/V 行/每行每头 scale)
     void *d_kvpo = nullptr, *d_kvpml = nullptr, *d_kvout = nullptr, *d_kvup = nullptr; // 核分片中间 / 芯级输出 (o 64KB + ml 1KB 连续) / qpkt 上传
-    float* kvo_pin = nullptr; // 芯级 (o, M, L) 回收 (pinned, 64KB + 1KB; 按维度拆时 vw*16*4+128)
-    uint8_t* kvp_pin = nullptr; // 按维度拆 kv 回合 payload staging (pinned, [3104 面板][192 K][4 scales][pad][vw V])
-    void *d_pfqp1 = nullptr, *d_pfpo1 = nullptr, *d_pfpml1 = nullptr; // 按维度拆 prefill: 本头 q 面板 / partial (o^T, M, L)
-    aclrtStream kvst = nullptr; // 按维度拆 prefill 独立流 (与 FFN 在飞批并行, v0 同步)
+    float* kvo_pin = nullptr; // 芯级 (o, M, L) 回收 (pinned, 64KB + 1KB)
     int64_t kv_cap = 0; // 每层每头容量 (1024 对齐)
     void *d_pfx[2] = {}, *d_pfmeta[2] = {}, *d_pfscr = nullptr, *d_pfhp = nullptr, *d_pfout = nullptr, *d_pfy16[2] = {}; // prefill: x f16 池/meta (批奇偶双份)/每核 scr/hp 池/y f32/y f16 回传
     uint8_t* wpin[2] = {}; // 加载期 repack 输出 staging (pinned, 奇偶双缓冲, 载完释放)
@@ -174,7 +168,6 @@ uint8_t* G_ax_pin = nullptr; // qkv 回合 x 的共享 ACL pinned (main 直接�
 int64_t G_kv_t0 = 0;
 int G_kv_x = 0, G_kv_y = 0;
 uint8_t* G_kvq_pin = nullptr; // kv 回合 qpkt 共享 ACL pinned (24832 q 面板 + 2592 当前行)
-int G_kv_nh = 0, G_kv_m = 1; // 按维度拆: NPU 头数 (尾部) x 每头芯数 (V 列均分, 每芯 128/m 列); 与 (T0,x,y) 互斥
 const bool KV_GBL[70] = {1,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,1,0,0,0,0,0,0,1}; // = !IS_SWA (10 个全注意力层)
 inline int kv_owner(int64_t p) { // -1 = GPU, 0..7 = NPU 芯
     if (G_kv_y == 0 || p < G_kv_t0) return -1;
@@ -532,24 +525,6 @@ void init(const int* fds, const uint64_t* eoff, int aq_rows, int o_cols, const u
             al(&ch.d_kvup, 27424);
             ck(aclrtMallocHost((void**)&ch.kvo_pin, 66560), "MallocHost kvo");
         }
-        if (G_kv_nh > 0 && c < G_kv_nh * G_kv_m) { // 按维度拆分片 (本芯 1 个头的全上下文, V 只存本芯列切片)
-            int vw = 128 / G_kv_m;
-            ch.kv_cap = ((int64_t)ctx + 1023) / 1024 * 1024;
-            al(&ch.d_kvk, (uint64_t)10 * ch.kv_cap * 192);
-            al(&ch.d_kvks, (uint64_t)10 * ch.kv_cap * 2);
-            al(&ch.d_kvv, (uint64_t)10 * ch.kv_cap * vw);
-            al(&ch.d_kvvs, (uint64_t)10 * ch.kv_cap * 2);
-            al(&ch.d_kvpo, (uint64_t)8 * vw * 16 * 4);
-            al(&ch.d_kvpml, 8 * 32 * 4);
-            al(&ch.d_kvout, (uint64_t)vw * 16 * 4 + 128);
-            al(&ch.d_kvup, 3456);
-            ck(aclrtMallocHost((void**)&ch.kvo_pin, (uint64_t)vw * 16 * 4 + 128), "MallocHost kvo1");
-            ck(aclrtMallocHost((void**)&ch.kvp_pin, 3456), "MallocHost kvp");
-            al(&ch.d_pfqp1, (uint64_t)(PF_T / 8) * 24832); // prefill: 本头面板 ~12.7MB + partial
-            al(&ch.d_pfpo1, (uint64_t)(PF_T / 8) * 8 * vw * 16 * 4);
-            al(&ch.d_pfpml1, (uint64_t)(PF_T / 8) * 256 * 4);
-            ck(aclrtCreateStream(&ch.kvst), "kvpf1 stream");
-        }
         for (int b = 0; b < 2; b++) {
             al(&ch.d_pfx[b], (uint64_t)PF_T * D_ * 2);
             al(&ch.d_pfmeta[b], PF_META_B);
@@ -570,7 +545,7 @@ void init(const int* fds, const uint64_t* eoff, int aq_rows, int o_cols, const u
     ck(aclrtSetCurrentContext(G_chips[0].ctx), "pfx ctx");
     for (int b = 0; b < 2; b++) ck(aclrtMallocHost((void**)&G_pfx_pin[b], (uint64_t)PF_T * D_ * 2), "MallocHost pfx"); // 共享 ACL pinned (跨芯全速)
     if (G_aq_rows) ck(aclrtMallocHost((void**)&G_ax_pin, (uint64_t)D_ * 2), "MallocHost axsh");
-    if (G_kv_y > 0 || G_kv_nh > 0) ck(aclrtMallocHost((void**)&G_kvq_pin, 27424), "MallocHost kvq");
+    if (G_kv_y > 0) ck(aclrtMallocHost((void**)&G_kvq_pin, 27424), "MallocHost kvq");
     if (!getenv("MIMO_NPU_NOBAR") && Bar::open_map()) { // doorbell 标志页探测
         int32_t seeds[NCHIP];
         for (int c = 0; c < NCHIP; c++) {
@@ -618,68 +593,6 @@ void enqueue_kv(int c, int gl, int64_t nrows, int32_t ins_slot, int32_t seq) { /
     ck(ACLRT_LAUNCH_KERNEL(k_kvdec)(8, ch.st, (char*)ch.d_kvk + lk * 192, (char*)ch.d_kvks + lk * 2, (char*)ch.d_kvv + lk * 128, (char*)ch.d_kvvs + lk * 2,
                                     ch.d_kvup, ch.d_kvpo, ch.d_kvpml, (int32_t)nrows, (int32_t)ch.kv_cap, ins_slot, ch.d_flag, seq, 0), "kvdec");
     ck(ACLRT_LAUNCH_KERNEL(k_kvmrg)(8, ch.st, ch.d_kvpo, ch.d_kvpml, ch.d_kvout, (char*)ch.d_kvout + 65536, ch.d_flag, seq), "kvmrg");
-}
-
-void enqueue_kvh(int c, int gl, int64_t nrows, int32_t ins_slot, int32_t seq) { // 按维度拆扫描回合: k_kvdec1 (门铃) + k_kvmrg1 (完成)
-    Chip& ch = G_chips[c];
-    int vw = 128 / G_kv_m;
-    int64_t lk = (int64_t)gl * ch.kv_cap;
-    ck(ACLRT_LAUNCH_KERNEL(k_kvdec1)(8, ch.st, (char*)ch.d_kvk + lk * 192, (char*)ch.d_kvks + lk * 2, (char*)ch.d_kvv + lk * vw, (char*)ch.d_kvvs + lk * 2,
-                                     ch.d_kvup, ch.d_kvpo, ch.d_kvpml, (int32_t)nrows, (int32_t)ch.kv_cap, ins_slot, vw, ch.d_flag, seq, 0), "kvdec1");
-    ck(ACLRT_LAUNCH_KERNEL(k_kvmrg1)(8, ch.st, ch.d_kvpo, ch.d_kvpml, ch.d_kvout, (char*)ch.d_kvout + (uint64_t)vw * 16 * 4, vw, ch.d_flag, seq), "kvmrg1");
-}
-
-// ---- 按维度拆 prefill (v0 同步版): 批量 KV 行上传 + k_kvpf1 独立流 ----
-// stg: GPU rope_pf 产出的行 staging [T][2592] (尾部头有效); 本芯取头 h 的 K/scales + V 列切片, 槽 = 位置 (p0+t)
-void kvh_pf_upload(int gl, int64_t p0, int T, const uint8_t* stg) {
-    int vw = 128 / G_kv_m;
-    for (int c = 0; c < G_kv_nh * G_kv_m; c++) {
-        Chip& ch = G_chips[c];
-        int h = 8 - G_kv_nh + c / G_kv_m, j = c % G_kv_m;
-        chip_bind(c);
-        int64_t g0 = p0 / 16, ng = (p0 + T - 1) / 16 - g0 + 1;
-        static thread_local std::vector<uint8_t> img, vimg, scimg;
-        img.resize((size_t)ng * 3072);
-        vimg.resize((size_t)T * vw);
-        scimg.resize((size_t)T * 2);
-        uint8_t* kb = (uint8_t*)ch.d_kvk + (uint64_t)gl * ch.kv_cap * 192;
-        ck(aclrtMemcpy(img.data(), img.size(), kb + (uint64_t)g0 * 3072, img.size(), ACL_MEMCPY_DEVICE_TO_HOST), "kvhpf k d2h"); // 边缘组保旧行
-        for (int t = 0; t < T; t++) {
-            const uint8_t* src = stg + (uint64_t)t * 2592 + (uint64_t)h * 192;
-            int64_t sl = p0 + t;
-            uint8_t* grp = img.data() + (sl / 16 - g0) * 3072 + (sl % 16) * 32;
-            for (int kk = 0; kk < 192; kk += 32) memcpy(grp + (kk / 32) * 512, src + kk, 32);
-        }
-        ck(aclrtMemcpy(kb + (uint64_t)g0 * 3072, img.size(), img.data(), img.size(), ACL_MEMCPY_HOST_TO_DEVICE), "kvhpf k h2d");
-        for (int t = 0; t < T; t++) memcpy(vimg.data() + (size_t)t * vw, stg + (uint64_t)t * 2592 + 1568 + (uint64_t)h * 128 + (uint64_t)j * vw, vw);
-        ck(aclrtMemcpy((uint8_t*)ch.d_kvv + ((uint64_t)gl * ch.kv_cap + p0) * vw, vimg.size(), vimg.data(), vimg.size(), ACL_MEMCPY_HOST_TO_DEVICE), "kvhpf v h2d");
-        for (int t = 0; t < T; t++) memcpy(scimg.data() + (size_t)t * 2, stg + (uint64_t)t * 2592 + 1536 + (uint64_t)h * 2, 2);
-        ck(aclrtMemcpy((uint8_t*)ch.d_kvks + ((uint64_t)gl * ch.kv_cap + p0) * 2, scimg.size(), scimg.data(), scimg.size(), ACL_MEMCPY_HOST_TO_DEVICE), "kvhpf ks h2d");
-        for (int t = 0; t < T; t++) memcpy(scimg.data() + (size_t)t * 2, stg + (uint64_t)t * 2592 + 1552 + (uint64_t)h * 2, 2);
-        ck(aclrtMemcpy((uint8_t*)ch.d_kvvs + ((uint64_t)gl * ch.kv_cap + p0) * 2, scimg.size(), scimg.data(), scimg.size(), ACL_MEMCPY_HOST_TO_DEVICE), "kvhpf vs h2d");
-    }
-}
-
-void kvh_pf_launch(int gl, int64_t p0, int T, const uint8_t* panels) { // panels [8 头][ntile][24832]; 每芯传本头切片, 独立流 seq=0
-    int ntile = (T + 7) / 8, vw = 128 / G_kv_m;
-    for (int c = 0; c < G_kv_nh * G_kv_m; c++) {
-        Chip& ch = G_chips[c];
-        int h = 8 - G_kv_nh + c / G_kv_m;
-        chip_bind(c);
-        ck(aclrtMemcpy(ch.d_pfqp1, (uint64_t)ntile * 24832, panels + (uint64_t)h * (PF_T / 8) * 24832, (uint64_t)ntile * 24832, ACL_MEMCPY_HOST_TO_DEVICE), "kvhpf qp h2d");
-        int64_t lk = (int64_t)gl * ch.kv_cap;
-        ck(ACLRT_LAUNCH_KERNEL(k_kvpf1)(8, ch.kvst, (char*)ch.d_kvk + lk * 192, (char*)ch.d_kvks + lk * 2, (char*)ch.d_kvv + lk * vw, (char*)ch.d_kvvs + lk * 2,
-                                        ch.d_pfqp1, ch.d_pfpo1, ch.d_pfpml1, ntile, T, (int32_t)p0, (int32_t)ch.kv_cap, vw, ch.d_flag, 0, 0), "kvpf1");
-    }
-}
-
-void kvh_pf_fetch(int c, int T, float* po, float* pml) { // 同步该芯 kvpf1 流并回读 partial
-    int ntile = (T + 7) / 8, vw = 128 / G_kv_m;
-    Chip& ch = G_chips[c];
-    chip_bind(c);
-    ck(aclrtSynchronizeStream(ch.kvst), "kvpf1 sync");
-    ck(aclrtMemcpy(po, (uint64_t)ntile * 8 * vw * 16 * 4, ch.d_pfpo1, (uint64_t)ntile * 8 * vw * 16 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "kvpf1 po d2h");
-    ck(aclrtMemcpy(pml, (uint64_t)ntile * 256 * 4, ch.d_pfpml1, (uint64_t)ntile * 256 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "kvpf1 pml d2h");
 }
 
 void enqueue_agv2(int c, int L, int32_t seq_q, int32_t seq_o) { // qkv+o 两相合并 (省一次入队/派发)
@@ -807,7 +720,6 @@ void worker_main(int c) {
         int64_t kv_n = kva ? kv_ccount(pos + 1, c) : 0;
         int kv_ow = kva ? kv_owner(pos) : -2;
         int32_t kv_ins = (kva && kv_ow == c) ? (int32_t)(kv_n - 1) : -1;
-        bool kvhm = G_kv_nh > 0, kvhA = kvhm && c < G_kv_nh * G_kv_m; // 按维度拆模式 / 本芯持切片
         int32_t base = ch.seq, s = 0;
         int gl = 0;
         for (int L = 0; L < N_LAYER_; L++) { // 整 token 预下发: 每层 [qkv][kv][o][ffn] 回合, 流内顺序 = 发布顺序
@@ -818,7 +730,6 @@ void worker_main(int c) {
                 if (kvl) { s++; enqueue_kv(c, gl, kv_n, kv_ins, base + s); }
                 if (o) enqueue_agv(c, L, 1, base + ++s);
             }
-            if (kvhm && KV_GBL[L] && kvhA) { s++; enqueue_kvh(c, gl, pos + 1, (int32_t)pos, base + s); }
             if (KV_GBL[L]) gl++;
             if (L >= 1 && L <= cnt) { s++; enqueue_layer(c, base + s, base + s); }
         }
@@ -856,21 +767,6 @@ void worker_main(int c) {
                 if (ch.barf) for (double tr = npu_now(); npu_now() - tr < est;) {}
                 while (!poll_done(c, base + s)) {}
                 ck(aclrtMemcpy(ch.kvo_pin, 66560, ch.d_kvout, 66560, ACL_MEMCPY_DEVICE_TO_HOST), "kvo d2h");
-                G_collect.fetch_add(1, std::memory_order_release);
-                ridx++;
-            }
-            if (kvhm && KV_GBL[L]) { // 按维度拆 kv 回合: 上传 payload -> 铃 -> 等 -> 回收 (o 切片, M, L); 不持切片的芯只对齐计数
-                while (G_pub.load(std::memory_order_acquire) < ridx) {}
-                if (kvhA) {
-                    s++;
-                    ck(aclrtMemcpy(ch.d_kvup, 3456, ch.kvp_pin, 3456, ACL_MEMCPY_HOST_TO_DEVICE), "kvh h2d");
-                    ring_seq(c, base + s);
-                    double est = (double)(pos + 1) * (194.0 + 128.0 / G_kv_m) / 60e9 + 6e-6; // 本芯扫描字节量 / 实测速率
-                    if (ch.barf) for (double tr = npu_now(); npu_now() - tr < est;) {}
-                    while (!poll_done(c, base + s)) {}
-                    int vw = 128 / G_kv_m;
-                    ck(aclrtMemcpy(ch.kvo_pin, (uint64_t)vw * 16 * 4 + 128, ch.d_kvout, (uint64_t)vw * 16 * 4 + 128, ACL_MEMCPY_DEVICE_TO_HOST), "kvh d2h");
-                }
                 G_collect.fetch_add(1, std::memory_order_release);
                 ridx++;
             }
@@ -992,10 +888,6 @@ int publish_ox(const uint8_t* ox16) { // o 回合: attn_out 尾段 f16 [o_cols]
 }
 int publish_kv(const uint8_t* qpkt) { // kv 扫描回合: qpkt = q A8 面板 + 当前行
     G_kvq_sh = qpkt;
-    G_pub.store(G_pub_cnt, std::memory_order_release);
-    return G_pub_cnt++;
-}
-int publish_kvh() { // 按维度拆 kv 回合: payload 已由 main 写进各芯 kvp_pin
     G_pub.store(G_pub_cnt, std::memory_order_release);
     return G_pub_cnt++;
 }
