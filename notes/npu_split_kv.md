@@ -122,3 +122,13 @@ qkv 行切 / o 列切到 8 芯的权重 gemv 分摊 (与 split-KV 正交, §5 "�
 - **"单发膨胀"已证伪**: 单芯门铃探针 (agv_test 模式 1) 铃→done确认 24.2µs (512行/芯) ≈ 背靠背 25µs — 门铃路径无水分, kernel 预下发后 init 早已完成, 合并 kernel 摊不出大钱。另: **AscendC::GetSystemCycle 在 310P 返回 0, kernel 内无计时源** (哨兵法实测)。
 - **最终速度 (全部修复后, 浅 4k)**: 基线 25.7ms; **最优 qkv=4096: 26.94ms (+17.6µs/层, −4.8%)**, 6144: 27.8, 8192: 28.8, 12288: 30.4; 精度 98.3/98.3 (与基线同级)。回合分解 (6144, diag): 上传+铃 11.7 + 自旋poll 57.5 (spin 贴身后多数首 poll 命中) + 回读 9.1, collect skew 最慢芯 +11.6。剩余 ~18µs/层净亏 = 发布前导 ~6 + wait 后才 launch rope..o 的 GPU 暴露 ~10 + 拼装/h2d + skew 尾, 都是 2-10µs 的小牙口。
 - **转正路径 (按收益)**: ① **CUDA 侧门铃**: rope/attn/mrg/o 在层首预队, 前面插一个自旋映射 pinned 的 k_gate (CUDA 映射内存往返 1.1µs 已有实测), CPU 拼装 h2d 后一个 store 放行 — 消 launch 暴露 ~10µs; ② x 上传改 BAR WC 写 (posted 无驱动调用, 消上传 11µs + skew ~12; 需探测 16KB 连续可见页 + 验证 MTE2 读 MMIO 写数据一致性); ③ 与 split-KV 的 q 下发回合合并 (真正的字节摊薄场景)。①+② 做完预计 4096-6144 份额可转正 ~0~+5%, 天花板仍受 poll 捕获 ~15µs 硬地板限制。
+
+## 12. 按维度拆已实现 (2026-12-17, 0bc3f24; 用户定稿方向: 每个 token 的 KV 都分到 CUDA+NPU, 无任何位置/token 轴拆分)
+
+**配置**: `MIMO_KV_NH` (NPU 拿的 kv 头数 0..8, 取尾部头) x `MIMO_KV_M` (每头芯数 1/2/4/8, NH*M <= 8), 与 (T0,x,y) 互斥, 暂不与 MIMO_NPU_QKV/O 组合。
+**拆分数学**: 注意力能干净切的维度只有 kv 头 (K 的 192 维切开会让 QK 点积跨设备求和, V 单独切列则 softmax 权重要跨设备广播 — 但组内共持全量 K 就都解决了): 组内每芯 = 全量 K (192+scale, 复制 M 份) + V 列切片 (128/M)。同组各芯对同数据跑同指令, S/softmax 完全一致, 零组内通信; 每个头在拥有者处完整算完 softmax, 输出按列拼接, **跨设备归并彻底消失** (对比 §10 位置拆的 9 方在线归并)。
+**实现**: NPU k_kvdec1/k_kvmrg1 (k_kvdec 的单头克隆, V 宽参数化, 插入含 vw=16 的 32B 窗口 RMW; kvmrg1 grid 必须 8 — 只发 1 block 会让 poll_done 永等, 实翻过车) + k_kvpf1 (单头 prefill, 片上因果界 pos0+t+1, 无 bnd 缓冲) + GPU rope 尾部头附加 staging (gh 参数, 平面照写 = v0 全 stride 不省显存) + decode 回合走既有 doorbell worker (payload [3104 面板][192 K][4 scale][vw V] 每芯 ~3.4KB, 回读 vw*16*4+128B) + prefill 批量上传 (K 分形组跨度 RMW + V 切片/scale 区间直写) + CPU 归一化 (o/L) 列拼 + cuMemcpy2D 逐行 patch。
+**验收 (全过)**: 独立对拍 kvdec1_test 16 用例 / kvpf1_test 6 用例全绿 (~1e-7, 参考 f2h 带次正规 RNE; kvpf1 参考曾有死列 P=1 路径越界读 V 的测试侧 bug); 引擎 test_gen: NH8/M1 98.3+96.7, NH2/M4 95+95, NH1/M8 98.3+96.7; test_prefill: NH8 与 NH2/M4 均 24/24+24/24, 5000-token 多 chunk KL 1.1e-5 + 24/24; 无拆分基线回归与改前同值。
+**速度现状 (v0 同步回合, 浅 300 token @8k ctx 实测)**: decode 38.9 -> 35.6~36.0 tok/s (-8%), prefill 195 -> 176~179 (-9%); 单头芯上扫描 (未流水化) vw=128 73.1 GB/s / vw=16 64.0 GB/s。
+**深 ctx 账 (按实测速率推算, 待实测)**: decode 每全局层芯上时间 = ctx*(196+128/M)B / 73GB/s, M=8 时 212B/pos: @960k = 2.9ms/层 vs GPU 扫 8 头 2.06ms/层 — **f16-PV 速率下任何 (NH,M) 深 ctx decode 都慢于纯 GPU** (芯均衡份额需 >=155GB/s, 已知唯一路径 int8-PV ~190, 未获精度批准故未做); K 复制 M 份是组内细分的固有带宽代价 (M=8 时 65% 字节是 K)。prefill 相反是 cube 受限: 8 芯合计 230T vs GPU 131T, kernel 从 v0 3.8T 流水化上去后深 ctx prefill 有大额正收益空间。
+**待办**: ① kvdec1/kvpf1 流水化 (结构同 kvdec 的 K 预取/事件化, 单头版还没做任何流水); ② GPU 平面按 gh 头紧凑化 (真正省显存, 当前全 stride); ③ 浅层回合固定开销 (~230µs/token) 压缩; ④ (需批准) int8-PV。
