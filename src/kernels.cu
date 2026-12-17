@@ -809,55 +809,8 @@ __global__ void __launch_bounds__(1024) k_norm_only_pf(const float* X, const flo
     for (int i = threadIdx.x; i < n; i += 1024) y[i] = __float2half(x[i] * inv * w[i]);
 }
 
-// split-KV 设备端归属闭式 (与 npu.h host 版逐式一致)
-__device__ __forceinline__ int dev_kv_owner(int64_t p, int64_t t0, int x, int y) {
-    if (y == 0 || p < t0) return -1;
-    int64_t r = (p - t0) % (int64_t)(x + 8 * y);
-    if (r < x) return -1;
-    return (int)((r - x) / y);
-}
-__device__ __forceinline__ int64_t dev_kv_gcount(int64_t n, int64_t t0, int x, int y) { // [0, n) 中 GPU 行数
-    if (y == 0 || n <= t0) return n;
-    int64_t m = n - t0, P = x + 8 * y, r = m % P;
-    return t0 + m / P * x + (r < x ? r : x);
-}
-__device__ __forceinline__ int64_t dev_kv_ccount(int64_t n, int c, int64_t t0, int x, int y) { // [0, n) 中芯 c 行数
-    if (y == 0 || n <= t0) return 0;
-    int64_t m = n - t0, P = x + 8 * y, r = m % P - x - (int64_t)c * y;
-    return m / P * y + (r < 0 ? 0 : (r > y ? y : r));
-}
-
-__global__ void __launch_bounds__(128) k_rope_qkv_pf(float* QKV, int pos0, float theta, float vscale, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs, int rsm, int qkvn, int64_t kvt0, int kvx, int kvy, uint8_t* stg) { // grid (34, T)
-    int pos = pos0 + blockIdx.y;
-    int sowner = -2, sslot = 0;
-    uint8_t* row = nullptr;
-    if (kvy > 0 && rsm == 0x7FFFFFFF) { // split-KV 全注意力层: 按归属写 (GPU 紧凑槽 / NPU 行进 stg[t])
-        int ow = dev_kv_owner(pos, kvt0, kvx, kvy);
-        sowner = ow;
-        sslot = (int)(ow < 0 ? dev_kv_gcount(pos, kvt0, kvx, kvy) : dev_kv_ccount(pos, ow, kvt0, kvx, kvy));
-        if (ow >= 0) row = stg + (uint64_t)blockIdx.y * 2592;
-    }
-    rope_qkv_body(QKV + (uint64_t)blockIdx.y * qkvn, pos, theta, vscale, kq, ks, vq, vs, rsm, blockIdx.x, sowner, sslot, nullptr, row);
-}
-
-// split-KV prefill q 面板打包: rope 后的 P_qkv -> 每 (kv头, 8-token tile) 的 NPU b8 转置面板 (探针打包公式) + qsc f16[128] (折 SCALE)
-// grid (8, ntile), block 128 (线程 = tile 行 tt*16+nn); 超出 T 的 pad 行清零 (NPU 侧靠 bnd=0 判死)
-__global__ void __launch_bounds__(128) k_qpack_pf(const float* QKV, int T, int ntile, int qkvn, float scale, uint8_t* qp) {
-    int h = blockIdx.x, j = blockIdx.y, r0 = threadIdx.x;
-    int tt = r0 >> 4, nn = r0 & 15, t = j * 8 + tt;
-    uint8_t* pb = qp + ((uint64_t)h * ntile + j) * 24832;
-    __half* psc = (__half*)(pb + 24576);
-    if (t >= T) {
-        for (int k = 0; k < HD; k++) pb[(uint64_t)(tt * 6 + k / 32) * 512 + 32 * (k % 16) + 2 * nn + (k % 32) / 16] = 0;
-        psc[r0] = __float2half(0.0f);
-        return;
-    }
-    const float* q = QKV + (uint64_t)t * qkvn + (uint64_t)(h * 16 + nn) * HD;
-    float amax = 0;
-    for (int k = 0; k < HD; k++) amax = fmaxf(amax, fabsf(q[k]));
-    float d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
-    psc[r0] = __float2half(d * scale);
-    for (int k = 0; k < HD; k++) pb[(uint64_t)(tt * 6 + k / 32) * 512 + 32 * (k % 16) + 2 * nn + (k % 32) / 16] = (uint8_t)(int8_t)roundf(q[k] * id);
+__global__ void __launch_bounds__(128) k_rope_qkv_pf(float* QKV, int pos0, float theta, float vscale, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs, int rsm, int qkvn) { // grid (34, T)
+    rope_qkv_body(QKV + (uint64_t)blockIdx.y * qkvn, pos0 + blockIdx.y, theta, vscale, kq, ks, vq, vs, rsm, blockIdx.x, -2, 0, nullptr, nullptr);
 }
 
 // GQA prefill 注意力 (KV Q8_0 已含本 chunk): grid (8 kv头, T), block 128; 每块 = 一个 (token, kv头) 的 16 个 q 头
@@ -985,7 +938,7 @@ __device__ __forceinline__ void pf_kv_st(__half (*sk)[PFA_SK], __half (*sv)[PFA_
     }
 }
 
-__global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs, const float* QKV, int pos0, float scale, int win, int rsm, const float* sink, __half* ATT, int qkvn, int T, int abl, int64_t kvt0, int kvx, int kvy, float* part, float* pml) { // abl 相位跳过掩码 (生产恒 0): 1 K反量化GM读 2 V同 4 S mma 8 softmax 16 PV mma
+__global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __half* ks, const uint8_t* vq, const __half* vs, const float* QKV, int pos0, float scale, int win, int rsm, const float* sink, __half* ATT, int qkvn, int T, int abl) { // abl 相位跳过掩码 (生产恒 0): 1 K反量化GM读 2 V同 4 S mma 8 softmax 16 PV mma
     extern __shared__ __align__(16) uint8_t pfsm[];
     __half (*sq)[PFA_SK] = (__half(*)[PFA_SK])pfsm; // [8q*16头][192]
     __half (*skb)[PFA_KB][PFA_SK] = (__half(*)[PFA_KB][PFA_SK])(pfsm + PFA_K); // [2 buf]
@@ -993,11 +946,9 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
     int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, kvh = blockIdx.y; // grid (qtile, kvh): 同 kvh 的 block 连续发射, 并发共享同一份 KV 流 (L2 复用, 深 ctx 是 DRAM bound)
     int tbase = blockIdx.x * PFA_NQ, tq = tbase + wp; // 本 warp 的 query token
     bool live = tq < T;
-    bool splt = kvy > 0 && win == 0; // split-KV 全注意力层: key 槽 = GPU 紧凑序, 上界 = gcount 阶梯
-    int pos = pos0 + (live ? tq : 0), n = splt ? (int)dev_kv_gcount(pos + 1, kvt0, kvx, kvy) : pos + 1;
+    int pos = pos0 + (live ? tq : 0), n = pos + 1;
     int lo = (win && n > win) ? n - win : 0; // 本 warp 的 key 下界
     int n3 = pos0 + (tbase + PFA_NQ - 1 < T ? tbase + PFA_NQ - 1 : T - 1) + 1; // 块内最晚 query 的 n
-    if (splt) n3 = (int)dev_kv_gcount(n3, kvt0, kvx, kvy);
     int lo0;
     { int nf = pos0 + tbase + 1; lo0 = (win && nf > win) ? nf - win : 0; } // 块内最早 query 的下界 = 并集起点
     int ulen = n3 - lo0; // 并集 key 数
@@ -1038,7 +989,7 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
             }
         }
         int k0 = lo > lo0 + i0 ? lo - (lo0 + i0) : 0; // 本 query 有效 key 在 tile 内的 [k0, k1)
-        int k1 = n - (lo0 + i0);
+        int k1 = pos + 1 - (lo0 + i0);
         if (k1 > tl) k1 = tl;
         if (!live) k1 = 0;
         float f0 = 1.0f, f1 = 1.0f;
@@ -1093,23 +1044,6 @@ __global__ void __launch_bounds__(256) k_attn_pf_mma(const uint8_t* kq, const __
         __syncthreads(); // 下一 tile 的 smem 就绪
     }
     if (!live) return;
-    if (part) { // split-KV partial 输出: 未归一 o f32 + (M 自然对数域, L); 全掩码 query 的 M=-1e30*ln2, 合并方 fo=0 湮灭
-#pragma unroll
-        for (int nt = 0; nt < 16; nt++) {
-            int col = (nt >> 1) * 16 + (nt & 1) * 8 + t4 * 2;
-            float* p0r = part + (uint64_t)tq * 16384 + (uint64_t)(kvh * 16 + qg) * VHD + col;
-            float* p1r = part + (uint64_t)tq * 16384 + (uint64_t)(kvh * 16 + qg + 8) * VHD + col;
-            p0r[0] = o[nt][0]; p0r[1] = o[nt][1];
-            p1r[0] = o[nt][2]; p1r[1] = o[nt][3];
-        }
-        if (t4 == 0) {
-            pml[(uint64_t)tq * 256 + kvh * 16 + qg] = rM0 * 0.6931471805599453f;
-            pml[(uint64_t)tq * 256 + kvh * 16 + qg + 8] = rM1 * 0.6931471805599453f;
-            pml[(uint64_t)tq * 256 + 128 + kvh * 16 + qg] = rL0;
-            pml[(uint64_t)tq * 256 + 128 + kvh * 16 + qg + 8] = rL1;
-        }
-        return;
-    }
     float inv0 = 1.0f / rL0, inv1 = 1.0f / rL1;
 #pragma unroll
     for (int nt = 0; nt < 16; nt++) { // o[头][v] -> ATT [tq][16384] (头 h 的 v 在 h*128+d)
