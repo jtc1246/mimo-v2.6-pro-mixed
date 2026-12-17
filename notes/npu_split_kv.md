@@ -106,7 +106,23 @@ prefill (tok/s; 新方案两个边界: 错层流水 保住/丢掉):
 - **实测 (对拍 test_gen 全过)**: 精度 96.7-98.3% (A8 QK 预期级, 五旋钮全开 98.3/96.7; 流水化+vsc 折 P 后复测 96.7/96.7 同级); **960k decode (流水化后同日同场景三连测): 基线 48.33 → s=1/3 43.05ms (+12.3%), s=1/2 50.58ms 仍拖后腿 — 最优 s 维持 ≈1/3~37%** (更早一轮曾测 46.7→42.8, 绝对值受双峰态漂移影响, 相对结论一致); **浅 ctx (T0 内) 25.78ms 与基线同速 — T0 零成本实证**。
 - **边界矩阵 (tests/kv_edge.py + test_gen, 全过)**: 跨 T0 逐 token 穿越 (T0=32/64) | T0=0 从头拆 | T0=1048576/1000000 纯 GPU | x=0 (超界全 NPU) | y=0 x>0 (惰性) | x=1048576 覆盖满 1M | y=131072 八芯恰满 1M (GPU 全局层 0 行 + setpos 900k 深扫, 芯间重度不均衡) | y=60000 大余数截断 (芯0 180k 行 4.67GB, 钳位分支 + 深扫) | 周期 9/19/24 不整除 | **y=1048576 单芯 27GB → 启动 aclrtMalloc 干净报错退出 (free 7.16GB)** | 五旋钮全开。
 - **kvdec 流水化 + vsc 折 P (2026-12-17 已做, 对拍全绿)**: ① K/ksc/vscl 双缓跨扫描块预取 (L1 K 双 192K 槽, 预取在上一块 PV 相位发出) + 批尾/QK 事件化 (QK drain 后屏障必须 PIPE_ALL, PIPE_V 实测竞态翻车; 事件不平衡会 507014 挂死); ② **vsc 折进 P** (P'=P·vsc, pf Cast 后 Brcb-f16 16 道铺开 + 平面 Mul ~0.5µs/批), V 侧免去量化 → 重排从 Mul 换成免 scale 的跨步 Adds, 删掉 Brcb/vsl per-subbatch 加载; ③ 半批 (128 key) Cast 乒乓双缓。**收益 (14 次交替采样, 快态对快态): 84.8→89.8 GB/s/芯 (+6%)**。**测量陷阱: 逐 run 双峰 ±12%** (run 内稳定, 跨 run 落快/慢态, 疑 GM 分配落点; 之前记录的"77.8→87.0 (+12%)"是慢态基线对快态新版的夸大, 已作废)。**证伪**: ⓐ MTE3 gather 转分形 (固定 vb 的 key 行 L1 连续, 256×32B burst/拷) 实测 ~9 cycle/burst, 全 gather 比全向量重排慢 ~8%, 混合分工也亏 — **MTE3 做 32B 粒度 gather 判死**; ⓑ ~170 目标不可达: V 转置只能在 V 管道 (f16 [16][16] 分形化的 32B 交错本质), V 管道 ~21.5µs/批 (softmax 6 + cast 2 + 重排 13 + 折 P 0.5) 钉死上限 ~125。
-- **下一步**: ① prefill 分摊 (k_kvpf 大 m cube kernel: FA2 式 Q-outer 128q×256k tile, Q A8 由 GPU rope_pf 产出 d2h 再广播 ~100MB/chunk, NPU partial (o,M,L) 10.7GB/chunk 回传 + seed 模式 GPU pf kernel 续扫, CPU 线程归并; 当前 prefill 越过 T0 直接报错); ② kv 回合与权重份额回合合并摊薄固定开销; ③ (搁置, 需用户批准精度) int8 PV: P 折 vsc 后按 q 列 a8 量化, V 以 K 式 int8 分形直存 GM (插入仍 4×32B), 免 Cast 免重排, 理论 ~190; ④ (搁置) 批内串行开销 ~12µs/批 (QK drain PIPE_ALL + 批尾链 + softmax 折叠屏障) 的深度重构, UB 里 si32 与 vi 复用同区是跨批重叠的硬障碍。
+- **下一步**: ① kv 回合与权重份额回合合并摊薄固定开销; ② (搁置, 需用户批准精度) int8 PV: P 折 vsc 后按 q 列 a8 量化, V 以 K 式 int8 分形直存 GM (插入仍 4×32B), 免 Cast 免重排, 理论 ~190; ③ (搁置) 批内串行开销 ~12µs/批 (QK drain PIPE_ALL + 批尾链 + softmax 折叠屏障) 的深度重构, UB 里 si32 与 vi 复用同区是跨批重叠的硬障碍。
+
+## 11. split-KV prefill 分摊已实现 (2026-12-17, v0 正确性版; 任意合法输入恢复可处理, 越 T0 守卫已删)
+
+**NPU kernel k_kvpf** (kernels_mimo_npu.cpp, 对拍 tests/npu_attn/kvpf_test 5 用例 + 吞吐):
+- 大 m 形态 = kvdec 的"加宽": 工作项 = (kv头, 128 q 行 tile = 8 token), 核间按工作项轮转 → **免芯内归并** (每核扫全分片, GM 总量 = 分片 × tile 数, 与分核方式无关); S/P/o 全程按 token 分块 [8 tt][64 key / 128 v][16 q], 每块恰是 kvdec 的几何 → QK/PV 各 8 发 n=16 mmad, 列片缩放/对折/掩码全部复用已验证访存模式; 阶梯因果掩码 = 每 token 一条连续 Duplicate (16 列 = 64B 对齐)。
+- q 面板 = 8 个 decode 探针转置面板拼接 ([N1][K1] 分形序) + qsc f16[128] (折 SCALE), 24832B/(头,tile); bnd[t] = 本芯 ccount(pos+1) 阶梯 (单调), 死列 (bnd=0 的 pad/无 key) 输出确定性垃圾由合并方 fo=exp(-3e38-M*)=0 自动湮灭, 无特判。
+- **对拍精度 o 相对 ~1e-6 (P dump 逐位一致)**; v0 全 PIPE_ALL 围栏 3.83 TFLOPS/芯 (cube 持续 28.7 的 13%), 流水化后置。
+- **调试坑 (本轮)**: ⓐ dump 覆盖陷阱 — 调试 dump 写 gpo[0] 被该 tile 正常流程的最终输出覆盖, 读到的全是 oacc 垃圾, 两轮"布局错误"假诊断全由此来 (dump 后必须跳过该 tile 剩余流程); ⓑ **310P f16 Mul/Cast 输出保留次正规** — 参考实现的 f2h 若 flush 次正规会差 0.5% (vsc~0.02 × P<3e-3 的乘积大量落入次正规区), f2h 必须实现次正规 RNE; ⓒ vsc Brcb 前要 PIPE_ALL (PIPE_V 结果相同但按 memory 教训加固)。
+
+**GPU/引擎侧** (kernels.cu + npu.h + mimo.cpp):
+- k_rope_qkv_pf 设备端归属闭式 (与 host 逐式一致), GPU 行写紧凑槽 / NPU 行写 [T][2592] staging; k_qpack_pf 批量 A8 面板; k_attn_pf_mma 阶梯上界 (dev_kv_gcount, 紧凑分片) + partial 输出模式 (未归一 o f32 + M 自然对数域 (exp2 域 ×ln2) + L)。
+- 批量上传 kvpf_upload: 每芯槽区间连续 (归属连续 ⇒ 追加), K 分形按组跨度整段 RMW (d2h+填+h2d, 几十 KB 级), V/scale 直写; 面板共享上传 + 每芯 bnd; k_kvpf 走独立流 + seq=0 (不碰 doorbell 协议), 与 FFN 在飞批并行。
+- pf_kv_mix: GPU partial 为初值, 逐芯在线折入 (16 线程), 归一 → f16 → P_att; v0 每全局层同步。
+
+**验收 (test_prefill: prefill vs 逐 token decode 同 prompt 对拍 + 续写)**: 基线(无拆)/纯GPU(T0 未越)/全NPU(T0=0,x=0)/细混合(T0=32,x=1,y=1)/粗混合(64,32,8)/5000-token 多 chunk(100,16,4) 全过 — 末 token top1 全一致, teacher-forced 21-24/24, KV 行 RMS 同量级 (1.4-2.4e-2), **5k 混合 KL 1.2e-6 + 24/24 完美** (短 prompt 的 KL ~3e-3~8e-3 为混沌路径噪声, 基线自身即 3e-3); decode 回归 test_gen 96.7/96.7 + kv_edge 全过; **T0 内 prefill 零成本实证 (195.5 vs 196 tok/s)**。
+**性能现状 (v0, 浅 300 token)**: 混合 prefill 160-164 tok/s vs 基线 196 (−18%, 同步回合开销); **深 ctx 下 v0 kvpf (3.83T/芯) 藏不进 GPU 窗口** (960k s=1/3 需 ~36s/chunk vs GPU 24s), 开拆分跑深 prefill 暂会净慢 — 转正需要: ① kvpf 流水化 (目标 ≥15 TFLOPS/芯, 路径同 kvdec: 事件化+双缓+KB 加大); ② 错层流水 (kvpf 回合藏进 GPU 相位); ③ partial 回传 f16 化 (现 f32 2GB/层/chunk)。
 
 ## 9. 注意力权重分摊 (2026-12-17 已实现, 可配置, 默认关)
 
