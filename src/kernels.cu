@@ -321,16 +321,28 @@ __global__ void __launch_bounds__(128) k_dq_q6k_f16(const uint8_t* W, int k, __h
 // rope: 前 64 维按 (i, i+32) 半折对旋转 (官方 rotate_half), inv_freq = theta^(-i/32); v 乘 attention_value_scale 后量化入缓存
 // 缓存行 = pos & rsm (SWA 层 2048 槽环形 rsm=2047, 全注意力层 rsm 取大值不回绕)
 // grid 34 x 128: 块 0..31 各 4 个 q 头 (warp 一头); 块 32: k 8 头 rope + 整行 Q8_0 入 K 缓存; 块 33: v 缩放量化入 V 缓存
-__device__ __forceinline__ void rope_qkv_body(float* qkv, int pos, float theta, float vscale, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs, int rsm, int b) {
+__device__ __forceinline__ void rope_qkv_body(float* qkv, int pos, float theta, float vscale, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs, int rsm, int b, int sowner, int sslot, float* qmir, uint8_t* nstage) {
     int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-    int slot = pos & rsm;
+    bool split = sowner >= -1; // split-KV 的全注意力层 (-2 = 关)
+    int owner = split ? sowner : -1; // -1 = GPU, >=0 = NPU 芯
+    int slot = split ? sslot : (pos & rsm);
     float inv = powf(theta, -(float)lane / 32.0f);
     float c = cosf(pos * inv), s = sinf(pos * inv);
     if (b < 32) {
         float* r = qkv + (b * 4 + wp) * HD;
         float x0 = r[lane], x1 = r[lane + 32];
-        r[lane] = x0 * c - x1 * s;
-        r[lane + 32] = x1 * c + x0 * s;
+        float y0 = x0 * c - x1 * s, y1 = x1 * c + x0 * s;
+        r[lane] = y0;
+        r[lane + 32] = y1;
+        if (split && qmir) { // rope 后完整 q 镜像 (CPU 做 A8 打包下发 NPU)
+            float* m = qmir + (b * 4 + wp) * HD;
+            m[lane] = y0;
+            m[lane + 32] = y1;
+            m[lane + 64] = r[lane + 64];
+            m[lane + 96] = r[lane + 96];
+            m[lane + 128] = r[lane + 128];
+            m[lane + 160] = r[lane + 160];
+        }
         return;
     }
     if (b == 32) {
@@ -342,6 +354,19 @@ __device__ __forceinline__ void rope_qkv_body(float* qkv, int pos, float theta, 
         }
         __syncthreads();
         const float* src = qkv + N_HEAD * HD;
+        if (owner >= 0) { // NPU 归属: 每头一个 scale 的 int8 行进 staging (布局 [8][192]K + [8]ksc@1536 + [8]vsc@1552 + [8][128]V@1568)
+            for (int h = wp; h < KV_H; h += 4) {
+                const float* r = src + h * HD;
+                float amax = 0;
+                for (int j = lane; j < HD; j += 32) amax = fmaxf(amax, fabsf(r[j]));
+#pragma unroll
+                for (int o2 = 16; o2 > 0; o2 >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o2));
+                float d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
+                for (int j = lane; j < HD; j += 32) nstage[h * HD + j] = (uint8_t)(int8_t)roundf(r[j] * id);
+                if (lane == 0) ((__half*)(nstage + 1536))[h] = __float2half(d);
+            }
+            return;
+        }
         uint8_t* krow = kq + (uint64_t)slot * KV_H * HD;
         __half* srow = ks + (uint64_t)slot * (KV_H * HD / 32);
         for (int blk = threadIdx.x; blk < KV_H * HD / 32; blk += 128) { // 每线程一个 Q8_0 块
@@ -354,6 +379,23 @@ __device__ __forceinline__ void rope_qkv_body(float* qkv, int pos, float theta, 
         return;
     }
     const float* src = qkv + N_HEAD * HD + KV_H * HD; // b == 33: v 缩放 + 量化
+    if (owner >= 0) {
+        for (int h = wp; h < KV_H; h += 4) {
+            const float* r = src + h * VHD;
+            float amax = 0;
+            float v4[4];
+            for (int t4 = 0; t4 < 4; t4++) {
+                v4[t4] = r[lane + t4 * 32] * vscale;
+                amax = fmaxf(amax, fabsf(v4[t4]));
+            }
+#pragma unroll
+            for (int o2 = 16; o2 > 0; o2 >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o2));
+            float d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
+            for (int t4 = 0; t4 < 4; t4++) nstage[1568 + h * VHD + lane + t4 * 32] = (uint8_t)(int8_t)roundf(v4[t4] * id);
+            if (lane == 0) ((__half*)(nstage + 1552))[h] = __float2half(d);
+        }
+        return;
+    }
     uint8_t* vrow = vq + (uint64_t)slot * KV_H * VHD;
     __half* srow = vs + (uint64_t)slot * (KV_H * VHD / 32);
     for (int blk = threadIdx.x; blk < KV_H * VHD / 32; blk += 128) {
@@ -368,8 +410,9 @@ __device__ __forceinline__ void rope_qkv_body(float* qkv, int pos, float theta, 
     }
 }
 
-__global__ void __launch_bounds__(128) k_rope_qkv(float* qkv, const int* dyn, float theta, float vscale, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs, int rsm) {
-    rope_qkv_body(qkv, dyn[1], theta, vscale, kq, ks, vq, vs, rsm, blockIdx.x);
+__global__ void __launch_bounds__(128) k_rope_qkv(float* qkv, const int* dyn, float theta, float vscale, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs, int rsm, float* qmir, uint8_t* nstage) {
+    bool split = rsm == 0x7FFFFFFF && dyn[3] >= 0; // split-KV 的全注意力层
+    rope_qkv_body(qkv, dyn[1], theta, vscale, kq, ks, vq, vs, rsm, blockIdx.x, split ? dyn[5] : -2, split ? dyn[4] : 0, qmir, nstage);
 }
 
 // GQA decode 注意力 (flash-decoding 分段, KV Q8_0): grid (8 kv头, NSEG), block 128
@@ -381,6 +424,7 @@ __global__ void __launch_bounds__(128) k_attn_dec(const uint8_t* kq, const __hal
     __shared__ float sml[16][3]; // 运行 max / sumexp / 本 tile 重标因子
     int tid = threadIdx.x, kvh = blockIdx.x, seg = blockIdx.y;
     int pos = dyn[1], n = pos + 1;
+    if (win == 0 && dyn[3] >= 0) n = dyn[3]; // split-KV: 全注意力层扫 GPU 紧凑分片 [0, n)
     int t0 = (win && n > win) ? n - win : 0, len = n - t0;
     int segl = ((len + NSEG - 1) / NSEG + 7) & ~7;
     int i0 = seg * segl;
@@ -504,6 +548,7 @@ __global__ void __launch_bounds__(128) k_attn_dec_mma(const uint8_t* kq, const _
     __shared__ float sM[16], sL[16], sF[16];
     int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, kvh = blockIdx.x, seg = blockIdx.y;
     int pos = dyn[1], n = pos + 1;
+    if (win == 0 && dyn[3] >= 0) n = dyn[3]; // split-KV: 全注意力层扫 GPU 紧凑分片
     int t0 = (win && n > win) ? n - win : 0, len = n - t0;
     int segl = ((len + NSEG - 1) / NSEG + 7) & ~7;
     int i0 = seg * segl;
@@ -597,9 +642,10 @@ __global__ void __launch_bounds__(128) k_attn_dec_mma(const uint8_t* kq, const _
 
 // 合并各段 + sink (SWA 层): sink 作为额外 softmax 列只进分母; grid 128 头, block 128 (v 维每线程一个)
 // 输出 attn_out f16 [128*128] (头 h 的 v 在 h*128+d, o_proj 的 k 序)
-__global__ void __launch_bounds__(128) k_attn_mrg(const float* po, const float2* pml, const int* dyn, int win, const float* sink, __half* attn_out) {
+__global__ void __launch_bounds__(128) k_attn_mrg(const float* po, const float2* pml, const int* dyn, int win, const float* sink, __half* attn_out, float* part) {
     int h = blockIdx.x, tid = threadIdx.x;
     int n = dyn[1] + 1;
+    if (win == 0 && dyn[3] >= 0) n = dyn[3]; // split-KV: GPU 分片行数
     int len = (win && n > win) ? win : n;
     int segl = ((len + NSEG - 1) / NSEG + 7) & ~7;
     int ns = (len + segl - 1) / segl;
@@ -611,6 +657,11 @@ __global__ void __launch_bounds__(128) k_attn_mrg(const float* po, const float2*
         float f = expf(ml.x - M);
         L += ml.y * f;
         acc += po[((uint64_t)s * N_HEAD + h) * VHD + tid] * f;
+    }
+    if (part) { // split-KV: 输出未归一化 (o, M, L) 给 CPU 跨设备归并 (映射 pinned)
+        part[h * VHD + tid] = acc;
+        if (tid == 0) { part[128 * VHD + h * 2] = M; part[128 * VHD + h * 2 + 1] = L; }
+        return;
     }
     attn_out[h * VHD + tid] = __float2half(acc / L);
 }
@@ -759,7 +810,7 @@ __global__ void __launch_bounds__(1024) k_norm_only_pf(const float* X, const flo
 }
 
 __global__ void __launch_bounds__(128) k_rope_qkv_pf(float* QKV, int pos0, float theta, float vscale, uint8_t* kq, __half* ks, uint8_t* vq, __half* vs, int rsm, int qkvn) { // grid (34, T)
-    rope_qkv_body(QKV + (uint64_t)blockIdx.y * qkvn, pos0 + blockIdx.y, theta, vscale, kq, ks, vq, vs, rsm, blockIdx.x);
+    rope_qkv_body(QKV + (uint64_t)blockIdx.y * qkvn, pos0 + blockIdx.y, theta, vscale, kq, ks, vq, vs, rsm, blockIdx.x, -2, 0, nullptr, nullptr);
 }
 
 // GQA prefill 注意力 (KV Q8_0 已含本 chunk): grid (8 kv头, T), block 128; 每块 = 一个 (token, kv头) 的 16 个 q 头

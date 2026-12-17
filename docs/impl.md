@@ -42,6 +42,11 @@ W2 affine 语义 (checkpoint w = u·s + b, u∈0..3): 零点全由 b 吸收; Σu
 | MIMO_NPU=0 | 回退纯 GPU + 专家盘上流式 (~1.2s/token, A/B 用) |
 | MIMO_NPU_NOBAR=1 | doorbell 全走 memcpy |
 | MIMO_PROF=1 | decode 相位分解 (逐相位同步, 本身拖慢) |
+| MIMO_NPU_QKV | decode 注意力 qkv 行切分摊给 NPU 的尾部行数 (1024 倍数或 27136 全 NPU, 默认 0; 详见 notes/npu_split_kv.md §9) |
+| MIMO_NPU_O | decode o 投影列切分摊给 NPU 的尾部输入列数 (1024 倍数 ≤16384, 默认 0) |
+| MIMO_ATTN_SHADOW=1 | 注意力分摊影子对拍 (GPU 全量 + NPU 并行只比较不回填, 调试) |
+| MIMO_NPU_DIAG=1 | 芯 0 qkv 回合相位计时 |
+| MIMO_NPU_BARPOLL=1 | 注意力回合 done 走 BAR 直读 (已证伪更慢, 仅对照) |
 
 ## 6. 当前性能 (2026-12-14)
 
