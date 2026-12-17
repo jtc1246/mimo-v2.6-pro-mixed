@@ -67,6 +67,19 @@ void d2h(void* dst, CUdeviceptr src, size_t bytes) { // 同步: 返回时数据�
 }
 void sync() { ck(cuStreamSynchronize(G_stream), "cuStreamSynchronize"); }
 
+void h2d2d(CUdeviceptr dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height) { // 逐行 strided h2d
+    CUDA_MEMCPY2D m = {};
+    m.srcMemoryType = CU_MEMORYTYPE_HOST;
+    m.srcHost = src;
+    m.srcPitch = spitch;
+    m.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    m.dstDevice = dst;
+    m.dstPitch = dpitch;
+    m.WidthInBytes = width;
+    m.Height = height;
+    ck(cuMemcpy2DAsync(&m, G_stream), "cuMemcpy2DAsync");
+}
+
 template <class... A> void launch(CUfunction f, unsigned gx, unsigned gy, unsigned block, A... args) { // 参数大小必须与 kernel 声明一致 (指针用 CUdeviceptr)
     void* params[] = {(void*)&args..., nullptr};
     ck(cuLaunchKernel(f, gx, gy, 1, block, 1, 1, 0, G_stream, params, nullptr), "cuLaunchKernel");
