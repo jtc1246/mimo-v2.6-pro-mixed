@@ -109,6 +109,9 @@ int s_route[N_MOE][TOPK]; // 最近一个 token 的路由 (dbg)
 float s_rw[N_MOE][TOPK];
 // prefill 批量 (chunk <= PF_T): 跨 chunk 错层流水 (glm v18 方案), 残差 P_x 与 NPU 在读的 host 缓冲按 chunk 双份, 其余为 front 内瞬态 (流内序安全)
 CUdeviceptr P_toks = 0, P_xh = 0, P_qkv = 0, P_att = 0, P_aout = 0, P_xh2 = 0, P_g = 0, P_u = 0, P_h16 = 0, P_fout = 0, P_gate = 0, P_ynpu = 0;
+CUdeviceptr P_kvstg = 0, P_qpk = 0, P_gpart = 0, P_gml = 0; // split-KV prefill: NPU 行 staging / q 面板 / GPU partial (o, ML)
+uint8_t *H_kvstg = nullptr, *H_qpk = nullptr, *H_att16 = nullptr;
+float *H_gpart = nullptr, *H_gml = nullptr, *H_npo = nullptr, *H_npml = nullptr;
 CUdeviceptr P_x[2] = {};
 float* P_gate_h = nullptr;
 uint8_t* P_xh16_h[2] = {};
@@ -128,7 +131,7 @@ double G_pfprof[8] = {}; // prefill 相位累计秒 (与 decode 分开): 0 gpu�
 int G_pfprof_n = 0; // 已累计的 (chunk, moe层) 数
 CUfunction F_gemv_q4k, F_gemv_q8, F_gemv_glu, F_gemv_q4k_sk, F_repack_q8, F_quant_q8, F_gemv_f32w, F_add_norm, F_copyf, F_flag, F_add;
 CUfunction F_embed, F_dq_q6k, F_rope, F_attn, F_attn_mrg, F_w2glu, F_w2down;
-CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_attn_pf_mma, F_attn_dec_mma, F_f32w_pf, F_silu_mul;
+CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_attn_pf_mma, F_attn_dec_mma, F_f32w_pf, F_silu_mul, F_qpack_pf;
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -650,6 +653,58 @@ void pf_begin(const PfCtx& c, const int* toks) { // P_toks 单份: 入队后即�
     Cu::launch(F_embed_pf, c.T, 1, 256, G_embed, P_toks, P_x[c.bi], D);
 }
 
+// split-KV prefill 混合层: NPU 行上传 + k_kvpf 回合 + GPU/8 芯 partial 跨设备归并 -> P_att (v0 同步版)
+void pf_kv_mix(int L, int T, int p0) {
+    int gl = G_glidx[L], ntile = (T + 7) / 8;
+    Cu::d2h(H_kvstg, P_kvstg, (uint64_t)T * 2592); // 同步点: rope/qpack/attn 全完成
+    Cu::d2h(H_qpk, P_qpk, (uint64_t)8 * ntile * 24832);
+    Npu::kvpf_upload(gl, p0, T, H_kvstg);
+    Npu::kvpf_launch(gl, p0, T, H_qpk);
+    Cu::d2h(H_gpart, P_gpart, (uint64_t)T * 16384 * 4);
+    Cu::d2h(H_gml, P_gml, (uint64_t)T * 256 * 4);
+    const int NTH = 16;
+    for (int cc = 0; cc < Npu::NCHIP; cc++) { // 逐芯取 partial 在线折入 (状态就地存 H_gpart/H_gml)
+        Npu::kvpf_fetch(cc, T, H_npo, H_npml);
+        vector<std::thread> ths;
+        for (int th = 0; th < NTH; th++) ths.emplace_back([&, th] {
+            for (int t = th; t < T; t += NTH) {
+                int j = t >> 3, tt = t & 7;
+                for (int g = 0; g < 128; g++) {
+                    int h = g >> 4, nn = g & 15;
+                    size_t pb = (size_t)h * ntile + j;
+                    float Mc = H_npml[pb * 256 + tt * 16 + nn], Lc = H_npml[pb * 256 + 128 + tt * 16 + nn];
+                    const float* oc = H_npo + pb * 16384 + (size_t)tt * 2048 + nn; // v 步距 16
+                    float* og = H_gpart + (size_t)t * 16384 + (size_t)g * 128;
+                    float Mg = H_gml[(size_t)t * 256 + g], Lg = H_gml[(size_t)t * 256 + 128 + g];
+                    float M1 = Mg >= Mc ? Mg : Mc, fg = expf(Mg - M1), fc = expf(Mc - M1);
+                    if (fc == 0.0f) { H_gml[(size_t)t * 256 + g] = M1; continue; } // 本芯死列 (无 key): 不动
+                    for (int v = 0; v < 128; v++) og[v] = og[v] * fg + fc * oc[(size_t)v * 16];
+                    H_gml[(size_t)t * 256 + g] = M1;
+                    H_gml[(size_t)t * 256 + 128 + g] = Lg * fg + Lc * fc;
+                }
+            }
+        });
+        for (auto& t2 : ths) t2.join();
+    }
+    { // 归一 -> f16 -> P_att
+        vector<std::thread> ths;
+        for (int th = 0; th < NTH; th++) ths.emplace_back([&, th] {
+            for (int t = th; t < T; t += NTH)
+                for (int g = 0; g < 128; g++) {
+                    float inv = 1.0f / H_gml[(size_t)t * 256 + 128 + g];
+                    const float* og = H_gpart + (size_t)t * 16384 + (size_t)g * 128;
+                    uint16_t* dst = (uint16_t*)H_att16 + (size_t)t * 16384 + (size_t)g * 128;
+                    for (int v = 0; v < 128; v += 8) {
+                        __m256 o8 = _mm256_mul_ps(_mm256_loadu_ps(og + v), _mm256_set1_ps(inv));
+                        _mm_storeu_si128((__m128i*)(dst + v), _mm256_cvtps_ph(o8, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                    }
+                }
+        });
+        for (auto& t2 : ths) t2.join();
+    }
+    Cu::h2d(P_att, H_att16, (uint64_t)T * 16384 * 2);
+}
+
 // 一层的 GPU 段 (attn 链 + 残差; moe 层再加路由分数 d2h + CPU 路由 + meta), 不含 NPU dispatch/join
 void pf_front(const PfCtx& c, int L) {
     int T = c.T, p0 = c.p0;
@@ -665,9 +720,14 @@ void pf_front(const PfCtx& c, int L) {
     CUdeviceptr vs_l = G_vs + G_kvoff[L] * (KV_H * VHD / 32) * 2;
     Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l, P_xh, D, EPS_LN);
     Cu::launch(F_gemm_q4k, gT, (QKV_N + 63) / 64, 128, G_qkvw + QKV_B * L, RB_D, D, QKV_N, P_xh, T, P_qkv);
-    Cu::launch(F_rope_pf, 34, T, 128, P_qkv, p0, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm, QKV_N);
-    if (G_attn_mma) { if (!(G_pf_abl & 32)) Cu::launch_sm(F_attn_pf_mma, (unsigned)((T + 7) / 8), KV_H, 256, 72704, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N, T, G_pf_abl); }
+    bool kvl = G_kvy > 0 && !swa; // split-KV 全注意力层
+    bool mix = kvl && Npu::kv_gcount((int64_t)p0 + T) < (int64_t)p0 + T; // 本 chunk 的 key 范围含 NPU 归属
+    Cu::launch(F_rope_pf, 34, T, 128, P_qkv, p0, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm, QKV_N,
+               (int64_t)(kvl ? G_kvt0 : 0), kvl ? G_kvx : 0, kvl ? G_kvy : 0, kvl ? P_kvstg : (CUdeviceptr)0);
+    if (mix) Cu::launch(F_qpack_pf, 8, (unsigned)((T + 7) / 8), 128, P_qkv, T, (T + 7) / 8, QKV_N, SCALE, P_qpk);
+    if (G_attn_mma) { if (!(G_pf_abl & 32)) Cu::launch_sm(F_attn_pf_mma, (unsigned)((T + 7) / 8), KV_H, 256, 72704, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N, T, G_pf_abl, (int64_t)(kvl ? G_kvt0 : 0), kvl ? G_kvx : 0, kvl ? G_kvy : 0, mix ? P_gpart : (CUdeviceptr)0, mix ? P_gml : (CUdeviceptr)0); }
     else Cu::launch(F_attn_pf, KV_H, T, 128, kq_l, ks_l, vq_l, vs_l, P_qkv, p0, SCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, P_att, QKV_N);
+    if (mix) pf_kv_mix(L, T, p0); // NPU 分片注意力 + 跨设备归并 -> P_att (v0 同步)
     Cu::launch(F_gemm_q4k, gT, D / 64, 128, G_ow + O_B * L, RB_O, O_K, D, P_att, T, P_aout);
     Cu::launch(F_add, 512, 1, 256, px, P_aout, T * D);
     Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l + (uint64_t)D * 4, P_xh2, D, EPS_LN);
@@ -782,6 +842,7 @@ void mimo_init(const char* dir, int gpu) {
     F_addnorm_pf = Cu::func("k_addnorm_pf");
     F_norm_only_pf = Cu::func("k_norm_only_pf");
     F_rope_pf = Cu::func("k_rope_qkv_pf");
+    F_qpack_pf = Cu::func("k_qpack_pf");
     F_attn_pf = Cu::func("k_attn_pf");
     F_attn_pf_mma = Cu::func("k_attn_pf_mma");
     Cu::set_smem(F_attn_pf_mma, 72704); // 动态 smem (kernels.cu PFA_SMEM)
@@ -1015,6 +1076,21 @@ void mimo_init(const char* dir, int gpu) {
         P_meta_h[0] = (uint8_t*)Cu::alloc_pinned(Npu::PF_META_B);
         P_meta_h[1] = (uint8_t*)Cu::alloc_pinned(Npu::PF_META_B);
         P_ynpu_h = (float*)Cu::alloc_pinned((uint64_t)PT * D * 4);
+        if (G_kvy > 0) { // split-KV prefill 分摊缓冲 (GPU 侧 +372MB, host ~760MB)
+            P_kvstg = Cu::alloc((uint64_t)PT * 2592);
+            P_qpk = Cu::alloc((uint64_t)8 * (PT / 8) * 24832);
+            P_gpart = Cu::alloc((uint64_t)PT * 16384 * 4);
+            P_gml = Cu::alloc((uint64_t)PT * 256 * 4);
+            H_kvstg = (uint8_t*)malloc((uint64_t)PT * 2592);
+            H_qpk = (uint8_t*)malloc((uint64_t)8 * (PT / 8) * 24832);
+            H_gpart = (float*)malloc((uint64_t)PT * 16384 * 4);
+            H_gml = (float*)malloc((uint64_t)PT * 256 * 4);
+            H_npo = (float*)malloc((uint64_t)PT * 16384 * 4);
+            H_npml = (float*)malloc((uint64_t)PT * 256 * 4);
+            H_att16 = (uint8_t*)malloc((uint64_t)PT * 16384 * 2);
+            if (!H_kvstg || !H_qpk || !H_gpart || !H_gml || !H_npo || !H_npml || !H_att16) { fprintf(stderr, "❌ split-KV prefill host 缓冲分配失败\n"); _Exit(1); }
+            if (!G_attn_mma) { fprintf(stderr, "❌ split-KV 需要 MIMO_ATTN_MMA=1 (prefill 阶梯上界只实现在 mma 路径)\n"); _Exit(1); }
+        }
     } else {
         fprintf(stderr, "⚠️ MIMO_NPU=0, 回退盘上流式专家\n");
         G_exph = (uint8_t*)Cu::alloc_pinned(TOPK * SLOT_B);
@@ -1033,7 +1109,6 @@ void mimo_prefill(const int* toks, int n, float* out_logits) {
     if (!Npu::G_npu_on) { fprintf(stderr, "❌ mimo_prefill 需要 NPU 模式\n"); _Exit(1); }
     G_pf_abl = getenv("MIMO_PF_ABL") ? atoi(getenv("MIMO_PF_ABL")) : 0;
     if (G_pos + n > G_ctx) { fprintf(stderr, "❌ 超出 KV 容量 %d (MIMO_CTX 可调)\n", G_ctx); _Exit(1); }
-    if (G_kvy > 0 && G_pos + n > G_kvt0) { fprintf(stderr, "❌ split-KV 的 prefill 分摊路径未完成 (本里程碑 decode 全链), prefill 不能越过 T0=%lld; 深 ctx 性能测试用 mimo_dbg_setpos\n", (long long)G_kvt0); _Exit(1); }
     int done = 0, lastT = 0, lastbi = 0;
     while (done < n) {
         int T1 = n - done < Npu::PF_T ? n - done : Npu::PF_T;

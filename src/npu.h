@@ -32,6 +32,7 @@
 #include "aclrtlaunch_k_pf_down.h"
 #include "aclrtlaunch_k_w8agv.h"
 #include "aclrtlaunch_k_w8agv2.h"
+#include "aclrtlaunch_k_kvpf.h"
 #include "aclrtlaunch_k_kvdec.h"
 #include "aclrtlaunch_k_kvmrg.h"
 
@@ -132,6 +133,8 @@ struct Chip {
     void *d_kvpo = nullptr, *d_kvpml = nullptr, *d_kvout = nullptr, *d_kvup = nullptr; // 核分片中间 / 芯级输出 (o 64KB + ml 1KB 连续) / qpkt 上传
     float* kvo_pin = nullptr; // 芯级 (o, M, L) 回收 (pinned, 64KB + 1KB)
     int64_t kv_cap = 0; // 每层每头容量 (1024 对齐)
+    void *d_pfqp = nullptr, *d_pfbnd = nullptr, *d_pfpo = nullptr, *d_pfpml = nullptr; // split-KV prefill: q 面板 / 阶梯上界 / partial (o^T, M, L)
+    aclrtStream kvst = nullptr; // kvpf 独立流 (与 FFN 在飞批并行, v0 同步使用)
     void *d_pfx[2] = {}, *d_pfmeta[2] = {}, *d_pfscr = nullptr, *d_pfhp = nullptr, *d_pfout = nullptr, *d_pfy16[2] = {}; // prefill: x f16 池/meta (批奇偶双份)/每核 scr/hp 池/y f32/y f16 回传
     uint8_t* wpin[2] = {}; // 加载期 repack 输出 staging (pinned, 奇偶双缓冲, 载完释放)
     uint8_t* pin = nullptr; // UP_TOTAL 上传 staging (pinned)
@@ -524,6 +527,11 @@ void init(const int* fds, const uint64_t* eoff, int aq_rows, int o_cols, const u
             al(&ch.d_kvout, 66560);
             al(&ch.d_kvup, 27424);
             ck(aclrtMallocHost((void**)&ch.kvo_pin, 66560), "MallocHost kvo");
+            al(&ch.d_pfqp, (uint64_t)8 * (PF_T / 8) * 24832); // split-KV prefill 缓冲 (~102+256+4MB/芯)
+            al(&ch.d_pfbnd, (uint64_t)PF_T * 4);
+            al(&ch.d_pfpo, (uint64_t)8 * (PF_T / 8) * 16384 * 4);
+            al(&ch.d_pfpml, (uint64_t)8 * (PF_T / 8) * 256 * 4);
+            ck(aclrtCreateStream(&ch.kvst), "kvpf stream");
         }
         for (int b = 0; b < 2; b++) {
             al(&ch.d_pfx[b], (uint64_t)PF_T * D_ * 2);
@@ -593,6 +601,68 @@ void enqueue_kv(int c, int gl, int64_t nrows, int32_t ins_slot, int32_t seq) { /
     ck(ACLRT_LAUNCH_KERNEL(k_kvdec)(8, ch.st, (char*)ch.d_kvk + lk * 192, (char*)ch.d_kvks + lk * 2, (char*)ch.d_kvv + lk * 128, (char*)ch.d_kvvs + lk * 2,
                                     ch.d_kvup, ch.d_kvpo, ch.d_kvpml, (int32_t)nrows, (int32_t)ch.kv_cap, ins_slot, ch.d_flag, seq, 0), "kvdec");
     ck(ACLRT_LAUNCH_KERNEL(k_kvmrg)(8, ch.st, ch.d_kvpo, ch.d_kvpml, ch.d_kvout, (char*)ch.d_kvout + 65536, ch.d_flag, seq), "kvmrg");
+}
+
+// ---- split-KV prefill 分摊 (v0 同步版): 批量 KV 行上传 + k_kvpf 独立流 ----
+// stg: GPU rope 产出的行 staging [T][2592] ([8][192]K + ksc[8]@1536 + vsc[8]@1552 + [8][128]V@1568), 仅 NPU 归属的行有效
+void kvpf_upload(int gl, int64_t p0, int T, const uint8_t* stg) {
+    std::vector<int> rows;
+    for (int c = 0; c < NCHIP; c++) {
+        Chip& ch = G_chips[c];
+        int64_t s0 = kv_ccount(p0, c), s1 = kv_ccount(p0 + T, c);
+        if (s1 == s0) continue;
+        rows.clear();
+        for (int t = 0; t < T; t++)
+            if (kv_owner(p0 + t) == c) rows.push_back(t);
+        chip_bind(c);
+        int64_t g0 = s0 / 16, ng = (s1 - 1) / 16 - g0 + 1, nr = s1 - s0;
+        static thread_local std::vector<uint8_t> img, vimg, scimg;
+        img.resize((size_t)ng * 3072);
+        vimg.resize((size_t)nr * 128);
+        scimg.resize((size_t)nr * 2);
+        for (int h = 0; h < 8; h++) {
+            uint8_t* kb = (uint8_t*)ch.d_kvk + (((uint64_t)gl * 8 + h) * ch.kv_cap + 0) * 192;
+            ck(aclrtMemcpy(img.data(), img.size(), kb + (uint64_t)g0 * 3072, img.size(), ACL_MEMCPY_DEVICE_TO_HOST), "kvpf k rmw d2h"); // 边缘组保旧行 (整段读回最简)
+            for (int64_t i = 0; i < nr; i++) {
+                const uint8_t* src = stg + (uint64_t)rows[i] * 2592 + (uint64_t)h * 192;
+                int64_t sl = s0 + i;
+                uint8_t* grp = img.data() + (sl / 16 - g0) * 3072 + (sl % 16) * 32;
+                for (int kk = 0; kk < 192; kk += 32) memcpy(grp + (kk / 32) * 512, src + kk, 32);
+            }
+            ck(aclrtMemcpy(kb + (uint64_t)g0 * 3072, img.size(), img.data(), img.size(), ACL_MEMCPY_HOST_TO_DEVICE), "kvpf k h2d");
+            for (int64_t i = 0; i < nr; i++) memcpy(vimg.data() + i * 128, stg + (uint64_t)rows[i] * 2592 + 1568 + (uint64_t)h * 128, 128);
+            ck(aclrtMemcpy((uint8_t*)ch.d_kvv + (((uint64_t)gl * 8 + h) * ch.kv_cap + s0) * 128, vimg.size(), vimg.data(), vimg.size(), ACL_MEMCPY_HOST_TO_DEVICE), "kvpf v h2d");
+            for (int64_t i = 0; i < nr; i++) memcpy(scimg.data() + i * 2, stg + (uint64_t)rows[i] * 2592 + 1536 + (uint64_t)h * 2, 2);
+            ck(aclrtMemcpy((uint8_t*)ch.d_kvks + (((uint64_t)gl * 8 + h) * ch.kv_cap + s0) * 2, scimg.size(), scimg.data(), scimg.size(), ACL_MEMCPY_HOST_TO_DEVICE), "kvpf ks h2d");
+            for (int64_t i = 0; i < nr; i++) memcpy(scimg.data() + i * 2, stg + (uint64_t)rows[i] * 2592 + 1552 + (uint64_t)h * 2, 2);
+            ck(aclrtMemcpy((uint8_t*)ch.d_kvvs + (((uint64_t)gl * 8 + h) * ch.kv_cap + s0) * 2, scimg.size(), scimg.data(), scimg.size(), ACL_MEMCPY_HOST_TO_DEVICE), "kvpf vs h2d");
+        }
+    }
+}
+
+void kvpf_launch(int gl, int64_t p0, int T, const uint8_t* panels) { // 面板共享上传 + 每芯 bnd + 独立流 launch (seq 0 = 不走门铃)
+    int ntile = (T + 7) / 8, Tp = ntile * 8;
+    static thread_local std::vector<int32_t> bnd;
+    bnd.resize(Tp);
+    for (int c = 0; c < NCHIP; c++) {
+        Chip& ch = G_chips[c];
+        chip_bind(c);
+        for (int t = 0; t < Tp; t++) bnd[t] = t < T ? (int32_t)kv_ccount(p0 + t + 1, c) : 0;
+        ck(aclrtMemcpy(ch.d_pfqp, (uint64_t)8 * ntile * 24832, panels, (uint64_t)8 * ntile * 24832, ACL_MEMCPY_HOST_TO_DEVICE), "kvpf qp h2d");
+        ck(aclrtMemcpy(ch.d_pfbnd, (uint64_t)Tp * 4, bnd.data(), (uint64_t)Tp * 4, ACL_MEMCPY_HOST_TO_DEVICE), "kvpf bnd h2d");
+        int64_t lk = (int64_t)gl * 8 * ch.kv_cap;
+        ck(ACLRT_LAUNCH_KERNEL(k_kvpf)(8, ch.kvst, (char*)ch.d_kvk + lk * 192, (char*)ch.d_kvks + lk * 2, (char*)ch.d_kvv + lk * 128, (char*)ch.d_kvvs + lk * 2,
+                                       ch.d_pfqp, ch.d_pfbnd, ch.d_pfpo, ch.d_pfpml, ntile, (int32_t)ch.kv_cap, 0, ch.d_flag, 0, 0), "kvpf");
+    }
+}
+
+void kvpf_fetch(int c, int T, float* po, float* pml) { // 同步该芯 kvpf 流并回读 partial
+    int ntile = (T + 7) / 8;
+    Chip& ch = G_chips[c];
+    chip_bind(c);
+    ck(aclrtSynchronizeStream(ch.kvst), "kvpf sync");
+    ck(aclrtMemcpy(po, (uint64_t)8 * ntile * 16384 * 4, ch.d_pfpo, (uint64_t)8 * ntile * 16384 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "kvpf po d2h");
+    ck(aclrtMemcpy(pml, (uint64_t)8 * ntile * 256 * 4, ch.d_pfpml, (uint64_t)8 * ntile * 256 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "kvpf pml d2h");
 }
 
 void enqueue_agv2(int c, int L, int32_t seq_q, int32_t seq_o) { // qkv+o 两相合并 (省一次入队/派发)
