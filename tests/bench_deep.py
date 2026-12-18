@@ -23,15 +23,20 @@ ids = mimo_tok.encode(text * 40)[: ag.pf_tokens]
 assert len(ids) == ag.pf_tokens
 mimo.init()
 for depth in [int(x) for x in ag.depths.split(",")]:
-    mimo.setpos(depth)
-    t0 = time.time()
-    lg = mimo.prefill(ids)
-    dt = time.time() - t0
+    mimo.setpos(depth)  # decode 在该深度本身测 (与 prefill 相互独立)
+    lg = mimo.step(198)
     nxt = int(lg.argmax())
+    for _ in range(3):
+        lg = mimo.step(nxt)
+        nxt = int(lg.argmax())
     t1 = time.time()
     for _ in range(ag.dec_tokens):
         lg = mimo.step(nxt)
         nxt = int(lg.argmax())
     d1 = (time.time() - t1) / ag.dec_tokens
+    mimo.setpos(depth)
+    t0 = time.time()
+    mimo.prefill(ids, want_logits=False)
+    dt = time.time() - t0
     print(f"📊 深度 {depth:>7}: prefill {ag.pf_tokens}/{dt:.2f}s = {ag.pf_tokens / dt:.0f} tok/s | decode {d1 * 1e3:.1f} ms/token = {1 / d1:.1f} tok/s", flush=True)
 os._exit(0)
