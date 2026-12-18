@@ -72,6 +72,12 @@ std::atomic<int> G_gen_cancel{0}; // 生成引擎取消标志 (mimo_prefill 的 
 const int* G_mm_pos = nullptr; // 媒体 embedding 注入 (mimo_generate 设置): prompt 内各占位 token 的绝对位置 (升序)
 const float* G_mm_embd = nullptr; // 对应的 f32 行 (G_mm_n, D); 缓冲由 python 持有, prefill 结束即清 (gen_run)
 int G_mm_n = 0;
+float G_itemp = 1.0f; // 当前生成的 1/temperature (mimo_generate 设置, 给 k_lstat2; 直接调用时恒 1.0)
+const float* G_stat_src = nullptr; // 最近一次 mimo_step/mimo_prefill 写出 logits 的缓冲 (GPU 统计量 mx/S 对应它)
+float G_stat_itemp = 1.0f; // 该统计量用的 1/temperature
+CUdeviceptr G_sstat = 0; // GPU 统计暂存: [0,8) S double, [8,12) mx float, [16,528) 分块 max
+float* G_sstat_h = nullptr; // 统计回写的映射 pinned 16B: [0] mx, [2..3] S (double)
+CUdeviceptr G_sstat_hd = 0;
 // prefill 批量 (chunk <= PF_T): 跨 chunk 错层流水 (glm v18 方案), 残差 P_x 与 NPU 在读的 host 缓冲按 chunk 双份, 其余为 front 内瞬态 (流内序安全)
 CUdeviceptr P_toks = 0, P_xh = 0, P_qkv = 0, P_att = 0, P_aout = 0, P_xh2 = 0, P_g = 0, P_u = 0, P_h16 = 0, P_fout = 0, P_gate = 0, P_ynpu = 0;
 CUdeviceptr P_x[2] = {};
@@ -97,6 +103,7 @@ int G_pfprof_n = 0; // 已累计的 (chunk, moe层) 数
 CUfunction F_gemv_q4k, F_gemv_q8, F_gemv_glu, F_gemv_q4k_sk, F_repack_q8, F_quant_q8, F_gemv_f32w, F_add_norm, F_copyf, F_flag, F_add;
 CUfunction F_embed, F_dq_q6k, F_rope, F_attn, F_attn_mrg, F_attn_one, F_l2pf, F_w2glu, F_w2down;
 CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_attn_pf_mma, F_attn_dec_mma, F_f32w_pf, F_silu_mul;
+CUfunction F_lstat1, F_lstat2, F_lstat_wb;
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -508,6 +515,9 @@ void mimo_init(const char* dir, int gpu) {
     Cu::ck(cuEventCreate(&G_pf_ev, CU_EVENT_DISABLE_TIMING), "pf_ev_create");
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
     F_silu_mul = Cu::func("k_silu_mul");
+    F_lstat1 = Cu::func("k_lstat1");
+    F_lstat2 = Cu::func("k_lstat2");
+    F_lstat_wb = Cu::func("k_lstat_wb");
     if (getenv("MIMO_CTX")) G_ctx = atoi(getenv("MIMO_CTX"));
     if (G_ctx < 256) G_ctx = 256;
     G_prof_lv = getenv("MIMO_PROF") ? atoi(getenv("MIMO_PROF")) : 0;
@@ -631,6 +641,9 @@ void mimo_init(const char* dir, int gpu) {
     G_red_d = Cu::devptr(G_red);
     G_xmir = (float*)Cu::alloc_pinned(D * 4);
     G_xmir_d = Cu::devptr(G_xmir);
+    G_sstat = Cu::alloc(528);
+    G_sstat_h = (float*)Cu::alloc_pinned(16);
+    G_sstat_hd = Cu::devptr(G_sstat_h);
     const char* nv = getenv("MIMO_NPU");
     if (!nv || atoi(nv) != 0) {
         memset(G_repaux + D, 0, 1024); // xu 紧凑区之后: 全 1 区 768B (m=2 行1 的散射源) + 补齐
@@ -697,7 +710,12 @@ void mimo_prefill(const int* toks, int n, float* out_logits) {
     if (!out_logits) { Cu::sync(); return; }
     Cu::launch(F_norm_only_pf, 1, 1, 1024, P_x[lastbi] + (uint64_t)(lastT - 1) * D * 4, G_mnorm, G_xh, D, EPS_LN);
     Cu::launch(F_gemv_q8, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
+    Cu::launch(F_lstat1, 128, 1, 256, G_logits, G_sstat + 16, G_sstat); // 文本段 max + sum exp 统计 (采样快路径), 随同步 d2h 一起完成
+    Cu::launch(F_lstat2, 128, 1, 256, G_logits, G_sstat + 16, G_itemp, G_sstat + 8, G_sstat);
+    Cu::launch(F_lstat_wb, 1, 1, 1, G_sstat + 8, G_sstat, G_sstat_hd);
     Cu::d2h(out_logits, G_logits, (uint64_t)VOCAB * 4);
+    G_stat_src = out_logits;
+    G_stat_itemp = G_itemp;
 }
 
 void mimo_dbg_setpos(int pos) { G_pos = pos; } // dbg: 深 ctx 速度测量用 (KV 清零分配, 零值行的计算/访存路径与真实相同)
@@ -733,7 +751,12 @@ void mimo_step(int token, float* out_logits) {
     }
     Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, pending_red, G_mnorm, G_xh, (CUdeviceptr)0, D, EPS_LN);
     Cu::launch(F_gemv_q8, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
+    Cu::launch(F_lstat1, 128, 1, 256, G_logits, G_sstat + 16, G_sstat); // 统计, 同 mimo_prefill
+    Cu::launch(F_lstat2, 128, 1, 256, G_logits, G_sstat + 16, G_itemp, G_sstat + 8, G_sstat);
+    Cu::launch(F_lstat_wb, 1, 1, 1, G_sstat + 8, G_sstat, G_sstat_hd);
     Cu::d2h(out_logits, G_logits, (uint64_t)VOCAB * 4);
+    G_stat_src = out_logits;
+    G_stat_itemp = G_itemp;
     if (pf0) Cu::launch2(F_l2pf, 1664, 1, 256, G_qkvw, QKV_B / 16, G_po);
 }
 
@@ -866,8 +889,9 @@ int mimo_ctx() { return G_ctx; }
 
 // 采样: 可采样集合 = (allow_text 时) 普通文本 [0, 151643) + spec 里的 ns 个特殊 token (调用方按思考状态给出)
 // 过滤语义与顺序按 HF transformers: presence_penalty (OpenAI 语义) -> temperature -> top_k -> top_p -> min_p, 归一化后抽样
-// 快路径 (默认参数形态): 一遍扫描拿文本段 max + top-64 候选 (阈值过滤 + 延迟压缩), 第二遍 exp 求总量 (~2ms);
-// 候选质量 >= top_p * 总量时 top_p 边界必在候选内, 与全量路径逐位一致 (同一 double 求和顺序); 不成立或非默认参数形态走全量路径 (全排序, 语义基准)
+// 快路径 (默认参数形态): 一遍扫描拿 top-64 候选 (阈值过滤 + 延迟压缩); 统计量 (文本段 max + exp 总和) 两个来源 —
+// 引擎刚算完的 logits 且 itemp 一致时用 GPU 统计 (k_lstat*, 随 decode 顺带算好, ~0.1ms, glm 同款, 与全量路径有 ulp 级差异),
+// 否则 host 第二遍 exp 求和 (~0.6ms, 与全量路径同一 double 求和顺序, 逐位一致)。候选质量 >= top_p * 总量时 top_p 边界必在候选内; 不成立或非默认参数形态走全量路径 (全排序, 语义基准)
 int mimo_sample_spec(const float* logits, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, const int* spec, int ns, int allow_text) {
     const int TOPC = 64, CBUF = 4096;
     if (G_swork.empty()) {
@@ -890,10 +914,12 @@ int mimo_sample_spec(const float* logits, float temperature, int top_k, float to
     double* e = G_sprob.data();
     int* cand = G_scand.data();
     if (allow_text && temperature > 0 && presence_penalty == 0 && top_p < 1.0f && top_k <= TOPC) {
+        bool gpu = logits == G_stat_src && 1.0f / temperature == G_stat_itemp; // itemp 算式与 mimo_generate 完全一致, 否则比不中
+        double itemp = 1.0 / temperature;
         float mx = logits[0];
         int nb = 0;
         float thr = -1e30f;
-        for (int i = 0; i < N_TEXT; i++) { // top-64 扫描: 比当前第 64 名大才收集, 攒满 CBUF 压缩一次; 顺带拿 max
+        for (int i = 0; i < N_TEXT; i++) { // top-64 扫描: 比当前第 64 名大才收集, 攒满 CBUF 压缩一次; 顺带拿 max (gpu 分支其实用不上, 但扫描本来就要读一遍)
             if (logits[i] > mx) mx = logits[i];
             if (logits[i] <= thr) continue;
             cand[nb++] = i;
@@ -906,17 +932,26 @@ int mimo_sample_spec(const float* logits, float temperature, int top_k, float to
             std::nth_element(cand, cand + TOPC - 1, cand + nb, [&](int a, int b) { return logits[a] > logits[b]; });
             nb = TOPC;
         }
+        float mxt = gpu ? G_sstat_h[0] : mx; // 文本段 max (两个来源数值相同)
+        mx = mxt;
         for (int j = 0; j < ns; j++)
             if (logits[spec[j]] > mx) mx = logits[spec[j]];
-        double S = 0; // 总量: 与全量路径同一顺序的 double 逐项求和 (文本升序 + spec), 逐位一致
-        for (int i = 0; i < N_TEXT; i++) S += std::exp((double)(logits[i] - mx) / temperature);
+        double S;
+        if (gpu) { // GPU 统计量 (k_lstat_wb 写的映射 pinned): 文本段总和换到全局 max 基准
+            double St;
+            memcpy(&St, G_sstat_h + 2, 8);
+            S = St * std::exp((double)(mxt - mx) * itemp);
+        } else { // host 总量: 与全量路径同一顺序的 double 逐项求和 (文本升序 + spec), 逐位一致
+            S = 0;
+            for (int i = 0; i < N_TEXT; i++) S += std::exp((double)(logits[i] - mx) / temperature);
+        }
         for (int j = 0; j < ns; j++) {
             cand[nb++] = spec[j];
-            S += std::exp((double)(logits[spec[j]] - mx) / temperature);
+            S += gpu ? std::exp((double)(logits[spec[j]] - mx) * itemp) : std::exp((double)(logits[spec[j]] - mx) / temperature);
         }
         double sc = 0;
         for (int i = 0; i < nb; i++) {
-            e[cand[i]] = std::exp((double)(logits[cand[i]] - mx) / temperature);
+            e[cand[i]] = gpu ? std::exp((double)(logits[cand[i]] - mx) * itemp) : std::exp((double)(logits[cand[i]] - mx) / temperature);
             sc += e[cand[i]];
         }
         std::sort(cand, cand + nb, [&](int a, int b) { return e[a] > e[b]; });
@@ -1054,6 +1089,7 @@ void mimo_generate(const int* toks, int n, float temperature, int top_k, float t
         G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
         G_rng = seed;
         G_gen_cancel.store(0);
+        G_itemp = temperature > 0 ? 1.0f / temperature : 0.0f;
         G_gen_toks.assign(toks, toks + n);
         G_mm_pos = mm_pos;
         G_mm_embd = mm_embd;

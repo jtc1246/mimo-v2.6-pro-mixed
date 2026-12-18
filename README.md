@@ -10,9 +10,9 @@ MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注�
 - ✅ NPU 片上严格 2.625 bpw (每芯 41.0GB): 不存 W2 修正平面, Σu 由 **m=2 mmad 的第二行 (全 1 向量) 同条指令现算** (C0−128·C1 整数域精确, 精度优于存 f32 W2); 单芯单测 gu/down vs f64 相对 <1e-6, hrep 逐字节一致, 整层链 125.8µs = gu 69.8 + down 53.4 (300 Gw/s; 存 W2 版 119µs, 2.625 的代价 ~6%)
 - ✅ KV 全 Q8_0 (ggml 语义) + SWA 层 2048 槽环形 (窗口 128): **1M ctx = 28.9GB, 默认 MIMO_CTX=1048576**
 - ✅ 正确性: 逐层对照 vs 官方 bf16 modeling (同路由下层 0-55 rel ≤0.008, 最终 logits GPU 路径 top1 一致/KL 9e-5, NPU 路径 (A8) top1 一致/KL ~1.4e-3); 自写 tokenizer 与官方逐 id 一致
-- ✅ OpenAI 兼容服务 (server.py, 见 [docs/server.md](docs/server.md)): 思考开关 / 续写 (含思考中) / temperature / seed / 流式 / 输出 token 缓存, C++ 生成队列 (每 token 零 python 调用) + 采样快路径 (~0.6ms, 与全量路径逐位一致); 不支持函数调用 / 自定义采样 / 磁盘前缀缓存
+- ✅ OpenAI 兼容服务 (server.py, 见 [docs/server.md](docs/server.md)): 思考开关 / 续写 (含思考中) / temperature / seed / 流式 / 输出 token 缓存, C++ 生成队列 (每 token 零 python 调用) + 采样快路径 (GPU 统计 k_lstat, ~0.09ms, 与全量路径逐 seed 一致); 不支持函数调用 / 自定义采样 / 磁盘前缀缓存
 - ✅ 多模态输入 (mimo_mm.py): 图片 / 视频 (有音轨一定带声音, 时间戳交错) / 音频, 官方三塔 bf16 CUDA ~3GB + 自实现预处理 (ffmpeg 解码 + 自写 mel/重采样), 上限按官方 API (fps=2 固定 / 2048 帧 / 131072 token / 单帧 300 token), 只支持 base64 且只能在 user 消息; 媒体转换缓存按 sha256 落盘 (mtime = 最后使用); 合成媒体实测: 红圆/彩条视频/正弦音全部识别正确
-- ⏳ 待做: 磁盘前缀缓存, 采样统计量挪 GPU (现 host ~0.6ms/token)
+- ⏳ 待做: 磁盘前缀缓存
 
 ## 用法
 

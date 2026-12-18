@@ -32,7 +32,7 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 
 采样默认值是 MiMo 官方 (generation_config / README Recommended sampling): temperature 1.0, top_p 0.95 (top_k / min_p / presence_penalty 关闭)。采样在 C++ 里 (`mimo_sample_spec`), 过滤语义与顺序按 HF transformers: presence_penalty → temperature → top_k → top_p → min_p; 可采样集合 = 普通文本 [0, 151643) + 当前状态的特殊 token (见下); 其余控制 token 不参与采样。结束 token 按官方 generation_config 三个: `<|endoftext|>` `<|im_end|>` `<|mimo_audio_eod|>`。
 
-采样实现: 快路径 ~0.6ms/token, 全 host — 一遍扫描拿文本段 max + top-64 候选 (阈值过滤 + 延迟压缩), 第二遍 exp 求总量 (与全量路径同一 double 求和顺序); 候选质量 ≥ top_p×总量时 top_p 边界必在候选内, 与全量路径**逐位一致** (tests/test_sample.py, 3000 seed x 8 种形态全部 0 差异)。presence_penalty≠0 / top_k>64 / top_p≥1 / 候选不够时走全量路径 (全排序 ~12ms, 语义基准)。没有 glm 那样的 GPU 统计 (k_lstat), 以后要压这 0.6ms 再移植。
+采样实现 (glm 同款三层): 快路径 ~0.09ms/token — GPU 在 decode/prefill 里顺带算好文本段 max 和 `sum(exp((l-max)/T))` (k_lstat1/2/wb, 写映射 pinned, 随 logits 的同步 d2h 一起完成), host 只扫一遍 logits 维护 top-64 候选 (阈值过滤+延迟压缩); 候选质量 ≥ top_p×总量时 top_p 边界必在候选内, 在候选上截断后前缀和+二分抽样, 与全量路径逐 seed 一致 (tests/test_sample_gpu.py, 真实 logits 3000 seed x 6 形态 0 差异)。指针或 itemp 不匹配 (非引擎 logits / 直接调用) 时统计量退回 host 计算 (~0.66ms, 与全量路径**逐位一致**, tests/test_sample.py); presence_penalty≠0 / top_k>64 / top_p≥1 / 候选不够时走全量路径 (全排序 ~14ms, 语义基准)。
 
 ### thinking 与思考状态机
 
@@ -77,4 +77,4 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 
 ## 6. 测试
 
-tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_sample.py` (采样快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存)。
+tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_sample.py` (host 统计快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_sample_gpu.py` (GPU 统计快路径 vs 全量, 需要引擎), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存)。
