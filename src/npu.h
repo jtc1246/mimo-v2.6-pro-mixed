@@ -30,10 +30,6 @@
 #include "aclrtlaunch_k_gemm_w2sp.h"
 #include "aclrtlaunch_k_pf_gu.h"
 #include "aclrtlaunch_k_pf_down.h"
-#include "aclrtlaunch_k_w8agv.h"
-#include "aclrtlaunch_k_w8agv2.h"
-#include "aclrtlaunch_k_kvdec.h"
-#include "aclrtlaunch_k_kvmrg.h"
 
 namespace {
 namespace Npu {
@@ -122,16 +118,6 @@ struct Chip {
     aclrtStream st = nullptr;
     void* d_w = nullptr; // 权重 blob (LAYER_BYTES * 69 + 洞槽)
     void *d_scr = nullptr, *d_yall = nullptr, *d_hall = nullptr, *d_hrep = nullptr, *d_haux = nullptr, *d_y = nullptr, *d_flag = nullptr;
-    void *d_aqw = nullptr, *d_aqsc = nullptr, *d_aqy = nullptr; // 注意力 qkv 行切份额: W8 [70层][blk][kf][16r][16k] + 每行 scale + y
-    void *d_oww = nullptr, *d_osc = nullptr, *d_oy = nullptr; // o 列切份额 (同布局, 行=6144, k=本芯列切片)
-    void* d_ax = nullptr; // 注意力回合 x 紧凑 f16 (qkv 12KB / o 切片共用)
-    uint8_t* ax_pin = nullptr; // x 上传 staging (ACL pinned)
-    float* aq_pin = nullptr; // qkv 行结果回收 (pinned, [aq_rc] f32)
-    float* oy_pin = nullptr; // o partial 回收 (pinned, [D_] f32)
-    void *d_kvk = nullptr, *d_kvks = nullptr, *d_kvv = nullptr, *d_kvvs = nullptr; // split-KV 分片 [10 全注意力层][8 头][cap] (K fractal 序/V 行/每行每头 scale)
-    void *d_kvpo = nullptr, *d_kvpml = nullptr, *d_kvout = nullptr, *d_kvup = nullptr; // 核分片中间 / 芯级输出 (o 64KB + ml 1KB 连续) / qpkt 上传
-    float* kvo_pin = nullptr; // 芯级 (o, M, L) 回收 (pinned, 64KB + 1KB)
-    int64_t kv_cap = 0; // 每层每头容量 (1024 对齐)
     void *d_pfx[2] = {}, *d_pfmeta[2] = {}, *d_pfscr = nullptr, *d_pfhp = nullptr, *d_pfout = nullptr, *d_pfy16[2] = {}; // prefill: x f16 池/meta (批奇偶双份)/每核 scr/hp 池/y f32/y f16 回传
     uint8_t* wpin[2] = {}; // 加载期 repack 输出 staging (pinned, 奇偶双缓冲, 载完释放)
     uint8_t* pin = nullptr; // UP_TOTAL 上传 staging (pinned)
@@ -148,187 +134,6 @@ bool G_npu_on = false;
 uint8_t* G_pfx_pin[2] = {}; // prefill x 共享 ACL pinned (芯 0 填一份, 各芯直接 h2d), 批奇偶双份
 
 void chip_bind(int c) { ck(aclrtSetCurrentContext(G_chips[c].ctx), "SetCurrentContext"); }
-
-// ---- 注意力权重分摊 (MIMO_NPU_QKV / MIMO_NPU_O, mimo.cpp 校验后传入) ----
-int G_aq_rows = 0; // qkv 行切 NPU 总份额 (尾部行), 每芯 aq_rc = /NCHIP
-int G_o_cols = 0; // o 列切 NPU 总份额 (尾部列), 每芯 o_kc = /NCHIP
-double G_aq_spin = 0, G_o_spin = 0; // 敲铃后首轮 poll 前的时钟自旋 (按实测速率估 kernel 时长, 省 poll 的 PCIe 占用)
-const uint8_t* G_ax_sh = nullptr; // qkv 回合共享 x f16 [6144] (main 写, worker 读)
-const uint8_t* G_ox_sh = nullptr; // o 回合共享 attn_out 尾段 f16 [o_cols] (芯 c 取 [c*o_kc, +o_kc))
-const uint8_t* G_kvq_sh = nullptr; // kv 回合共享 qpkt (q A8 面板 24832 + 当前行 2592)
-std::atomic<int64_t> G_tok_pos{0}; // 本 token 的 pos (worker 算归属/行数)
-int G_diag = 0; // MIMO_NPU_DIAG=1: 芯 0 的 aq 回合相位计时 + 芯间 collect skew
-double G_aq_t[4] = {};
-int G_aq_tn = 0;
-double G_aqc_t[NCHIP]; // 本回合各芯 collect 时刻 (diag)
-double G_aqc_skew = 0, G_aqc_last = 0; // max-min / max-芯0 累计
-int G_aqc_n = 0;
-uint8_t* G_ax_pin = nullptr; // qkv 回合 x 的共享 ACL pinned (main 直接写, 各芯免 memcpy 直接 h2d; G_pfx_pin 同款)
-// ---- split-KV (MIMO_KV_T0/X/Y): owner(p) = p<T0 ? GPU : 周期轮转 (周期 x+8y, 前 x 个 GPU, 其后每芯 y 个) ----
-int64_t G_kv_t0 = 0;
-int G_kv_x = 0, G_kv_y = 0;
-uint8_t* G_kvq_pin = nullptr; // kv 回合 qpkt 共享 ACL pinned (24832 q 面板 + 2592 当前行)
-const bool KV_GBL[70] = {1,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,1,0,0,0,0,0,0,1}; // = !IS_SWA (10 个全注意力层)
-inline int kv_owner(int64_t p) { // -1 = GPU, 0..7 = NPU 芯
-    if (G_kv_y == 0 || p < G_kv_t0) return -1;
-    int64_t r = (p - G_kv_t0) % (G_kv_x + 8 * G_kv_y);
-    if (r < G_kv_x) return -1;
-    return (int)((r - G_kv_x) / G_kv_y);
-}
-inline int64_t kv_gcount(int64_t n) { // [0, n) 中 GPU 行数
-    if (G_kv_y == 0 || n <= G_kv_t0) return n;
-    int64_t m = n - G_kv_t0, P = G_kv_x + 8 * G_kv_y, r = m % P;
-    return G_kv_t0 + m / P * G_kv_x + (r < G_kv_x ? r : G_kv_x);
-}
-inline int64_t kv_ccount(int64_t n, int c) { // [0, n) 中芯 c 行数
-    if (G_kv_y == 0 || n <= G_kv_t0) return 0;
-    int64_t m = n - G_kv_t0, P = G_kv_x + 8 * G_kv_y, r = m % P - G_kv_x - (int64_t)c * G_kv_y;
-    return m / P * G_kv_y + (r < 0 ? 0 : (r > G_kv_y ? G_kv_y : r));
-}
-inline int64_t kv_slot(int64_t p) { // 属主内紧凑槽号 (GPU 或芯)
-    int c = kv_owner(p);
-    if (c < 0) return kv_gcount(p);
-    return kv_ccount(p, c);
-}
-int G_barpoll = 0; // MIMO_NPU_BARPOLL=1: 注意力回合 done 走 BAR 直读 — 已证伪 (2026-12-17 实测比 memcpy 慢 15µs/回合: MMIO 读抢 GM 仲裁拖慢 kernel + completion 挤上行, 与 glm FFN 场景结论一致), 仅留作对照
-
-inline float h2f_full(uint16_t h) { // fp16 -> f32, 次正规精确展开 (q4_K 的 d/dmin 可能次正规)
-    uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1F, mt = h & 0x3FF;
-    uint32_t u;
-    if (e == 0) {
-        if (!mt) u = s;
-        else {
-            int sh = 0;
-            while (!(mt & 0x400)) { mt <<= 1; sh++; }
-            u = s | ((uint32_t)(113 - sh) << 23) | ((mt & 0x3FF) << 13);
-        }
-    } else u = s | ((e + 112) << 23) | (mt << 13);
-    float f;
-    memcpy(&f, &u, 4);
-    return f;
-}
-
-inline uint16_t f2h_rn(float f) { // f32 -> fp16 就近偶数舍入 (scale 都是正常数, 次正规不会出现)
-    uint32_t u;
-    memcpy(&u, &f, 4);
-    uint32_t s = (u >> 16) & 0x8000, e = (u >> 23) & 0xFF, mnt = u & 0x7FFFFF;
-    if (e == 0) return (uint16_t)s;
-    int ne = (int)e - 127 + 15;
-    if (ne <= 0) return (uint16_t)s;
-    if (ne >= 31) return (uint16_t)(s | 0x7BFF);
-    uint32_t mant = mnt >> 13, rest = mnt & 0x1FFF;
-    if (rest > 0x1000 || (rest == 0x1000 && (mant & 1))) mant++;
-    return (uint16_t)(s | ((uint32_t)(ne << 10) + mant));
-}
-
-// q4_K 行的列区间 [c0, c1) 解码到 out (c0/c1 为 32 的倍数); 布局与 kernels.cu gemv2_row/scale_min_k4_bl 同源:
-// 超块 144B = d f16 + dmin f16 + 12B 6bit scale/min + 128B 4bit q (子块 2g/2g+1 共 32B 低/高 nibble), w = d*sc*q - dmin*mn
-inline void dq_q4k_cols(const uint8_t* row, int c0, int c1, float* out) {
-    for (int c = c0; c < c1;) {
-        const uint8_t* b = row + (uint64_t)(c >> 8) * 144;
-        int j = (c & 255) >> 5, jj = j - 4;
-        int sc, mn;
-        if (j < 4) { sc = b[4 + j] & 63; mn = b[8 + j] & 63; }
-        else { sc = (b[12 + jj] & 15) | ((b[4 + jj] >> 6) << 4); mn = (b[12 + jj] >> 4) | ((b[8 + jj] >> 6) << 4); }
-        uint16_t dh, mh;
-        memcpy(&dh, b, 2);
-        memcpy(&mh, b + 2, 2);
-        float d1 = h2f_full(dh) * (float)sc, m1 = h2f_full(mh) * (float)mn;
-        const uint8_t* qs = b + 16 + 32 * (j >> 1);
-        int sh = (j & 1) * 4;
-        for (int i = c & 31; i < 32 && c < c1; i++, c++) out[c - c0] = d1 * (float)((qs[i] >> sh) & 15) - m1;
-    }
-}
-
-// 16 行 f32 (各 kk 列) -> 每行 int8 + f16 scale, fractal 打包 [kf][16r][16k] 进 wdst, scale 进 scdst[16]
-inline void pack_w8_block(const float* rows, int kk, int8_t* wdst, uint16_t* scdst) {
-    int nkf = kk / 16;
-    for (int r = 0; r < 16; r++) {
-        const float* w = rows + (uint64_t)r * kk;
-        float amax = 1e-30f;
-        for (int c = 0; c < kk; c++) amax = std::max(amax, std::fabs(w[c]));
-        float sc0 = amax / 127.0f;
-        uint16_t sh = f2h_rn(sc0 < 6.2e-5f ? 6.2e-5f : sc0); // fp16 次正规下限钳住 (片上 Cast 会 flush 0, 整行 y 变 0 的真实翻车)
-        float scf = h2f_full(sh);
-        scdst[r] = sh;
-        for (int kf = 0; kf < nkf; kf++)
-            for (int c = 0; c < 16; c++) {
-                int v = (int)lrintf(w[kf * 16 + c] / scf);
-                wdst[((uint64_t)kf * 16 + r) * 16 + c] = (int8_t)(v > 127 ? 127 : (v < -127 ? -127 : v));
-            }
-    }
-}
-
-// 加载 70 层注意力份额: 读 qkv 尾部行 / o 全行 (q4_K) -> 解码 + W8 量化 + 打包 -> 逐芯 h2d
-// qkv_off/o_off = 各层 q4_K 张量绝对文件偏移 (mimo.cpp 解析); 行距 qkv 3456B / o 9216B
-void attn_load(const int* fds, const uint64_t* qkv_off, const uint64_t* o_off) {
-    if (!G_aq_rows && !G_o_cols) return;
-    double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    const int QKV_N_ = 27136, O_K_ = 16384;
-    const uint64_t RB_Q = 3456, RB_O_ = 9216;
-    int aq_rc = G_aq_rows / NCHIP, o_kc = G_o_cols / NCHIP;
-    uint64_t aq_wst = (uint64_t)aq_rc * D_, o_wst = (uint64_t)D_ * o_kc; // 每层每芯 W8 字节
-    std::vector<uint8_t> qraw((uint64_t)G_aq_rows * RB_Q), oraw(G_o_cols ? (uint64_t)D_ * RB_O_ : 0);
-    std::vector<std::vector<uint8_t>> wst(NCHIP); // 每芯打包 staging: [qkv w][qkv sc][o w][o sc]
-    uint64_t st_qsc = aq_wst, st_ow = st_qsc + (uint64_t)aq_rc * 2, st_osc = st_ow + o_wst;
-    for (int c = 0; c < NCHIP; c++) wst[c].resize(st_osc + (uint64_t)D_ * 2);
-    int aq_nb = aq_rc / 16, o_nb = G_o_cols ? D_ / 16 : 0;
-    for (int L = 0; L < N_LAYER_; L++) {
-        if (G_aq_rows) {
-            uint64_t off = qkv_off[L] + (uint64_t)(QKV_N_ - G_aq_rows) * RB_Q, len = (uint64_t)G_aq_rows * RB_Q;
-            for (uint64_t got = 0; got < len;) {
-                ssize_t r = pread(fds[L], qraw.data() + got, len - got, off + got);
-                if (r <= 0) { fprintf(stderr, "❌ 层 %d qkv 读失败\n", L); _Exit(1); }
-                got += r;
-            }
-        }
-        if (G_o_cols) {
-            for (uint64_t got = 0; got < (uint64_t)D_ * RB_O_;) {
-                ssize_t r = pread(fds[L], oraw.data() + got, (uint64_t)D_ * RB_O_ - got, o_off[L] + got);
-                if (r <= 0) { fprintf(stderr, "❌ 层 %d o 读失败\n", L); _Exit(1); }
-                got += r;
-            }
-        }
-        int ntask = NCHIP * (aq_nb + o_nb);
-        std::atomic<int> next{0};
-        std::vector<std::thread> ths;
-        for (int t = 0; t < 32; t++) ths.emplace_back([&] {
-            std::vector<float> buf((uint64_t)16 * D_);
-            while (true) {
-                int ti = next.fetch_add(1);
-                if (ti >= ntask) break;
-                int c = ti / (aq_nb + o_nb), b = ti % (aq_nb + o_nb);
-                if (b < aq_nb) { // qkv 块: 本芯局部行 [c*aq_rc + b*16, +16), 全 6144 列
-                    for (int r = 0; r < 16; r++) dq_q4k_cols(qraw.data() + ((uint64_t)c * aq_rc + b * 16 + r) * RB_Q, 0, D_, buf.data() + (uint64_t)r * D_);
-                    pack_w8_block(buf.data(), D_, (int8_t*)(wst[c].data() + (uint64_t)b * 16 * D_), (uint16_t*)(wst[c].data() + st_qsc) + b * 16);
-                } else { // o 块: 输出行 [b'*16, +16), 本芯列 [O_K - o_cols + c*o_kc, +o_kc)
-                    int b2 = b - aq_nb, c0 = O_K_ - G_o_cols + c * o_kc;
-                    for (int r = 0; r < 16; r++) dq_q4k_cols(oraw.data() + ((uint64_t)b2 * 16 + r) * RB_O_, c0, c0 + o_kc, buf.data() + (uint64_t)r * o_kc);
-                    pack_w8_block(buf.data(), o_kc, (int8_t*)(wst[c].data() + st_ow + (uint64_t)b2 * 16 * o_kc), (uint16_t*)(wst[c].data() + st_osc) + b2 * 16);
-                }
-            }
-        });
-        for (auto& t : ths) t.join();
-        std::vector<std::thread> h2d;
-        for (int c = 0; c < NCHIP; c++) h2d.emplace_back([&, c] {
-            Chip& ch = G_chips[c];
-            ck(aclrtSetCurrentContext(ch.ctx), "attn ctx");
-            if (G_aq_rows) {
-                ck(aclrtMemcpy((char*)ch.d_aqw + (uint64_t)L * aq_wst, aq_wst, wst[c].data(), aq_wst, ACL_MEMCPY_HOST_TO_DEVICE), "aqw h2d");
-                ck(aclrtMemcpy((char*)ch.d_aqsc + (uint64_t)L * aq_rc * 2, (uint64_t)aq_rc * 2, wst[c].data() + st_qsc, (uint64_t)aq_rc * 2, ACL_MEMCPY_HOST_TO_DEVICE), "aqsc h2d");
-            }
-            if (G_o_cols) {
-                ck(aclrtMemcpy((char*)ch.d_oww + (uint64_t)L * o_wst, o_wst, wst[c].data() + st_ow, o_wst, ACL_MEMCPY_HOST_TO_DEVICE), "ow h2d");
-                ck(aclrtMemcpy((char*)ch.d_osc + (uint64_t)L * D_ * 2, (uint64_t)D_ * 2, wst[c].data() + st_osc, (uint64_t)D_ * 2, ACL_MEMCPY_HOST_TO_DEVICE), "osc h2d");
-            }
-        });
-        for (auto& t : h2d) t.join();
-        if (L % 10 == 0) fprintf(stderr, "\rℹ️ 注意力份额层 %d/%d", L, N_LAYER_);
-    }
-    double t1 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    fprintf(stderr, "\rℹ️ 注意力份额加载完成 (qkv %d 行 + o %d 列, 每芯 %.2fGB, %.1fs)\n", G_aq_rows, G_o_cols,
-            (double)N_LAYER_ * (aq_wst + (uint64_t)aq_rc * 2 + o_wst + (uint64_t)D_ * 2) / 1e9, t1 - t0);
-}
 
 // 打包专家 e 在芯 c 的切片到 out (EXP_BYTES); raw = 该层文件专家区起点 (文件偏移 emin), off9 = 9 张量绝对文件偏移
 void pack_expert_chip(const uint8_t* raw, uint64_t emin, const uint64_t* off9, int c, uint8_t* out) {
@@ -450,23 +255,10 @@ void load_all(const int* fds, const uint64_t* eoff) {
     fprintf(stderr, "\rℹ️ NPU 权重加载+repack 完成 (%d 芯 x %.1fGB, %.1fs)\n", NCHIP, LAYER_BYTES * (double)N_MOE / 1e9, t1 - t0);
 }
 
-void init(const int* fds, const uint64_t* eoff, int aq_rows, int o_cols, const uint64_t* qkv_off, const uint64_t* o_off, int64_t kv_t0, int kv_x, int kv_y, int64_t ctx) {
-    G_kv_t0 = kv_t0;
-    G_kv_x = kv_x;
-    G_kv_y = kv_y;
-    G_aq_rows = aq_rows;
-    G_o_cols = o_cols;
-    auto agv_est = [](double bytes) { // kernel 时长估计: agv_test 实测分段速率 + 门铃观察/散射固定项; spin 对齐到首个 poll 读取点刚好晚于 done
-        double rate = bytes < 4e6 ? 124e9 : (bytes < 8e6 ? 140e9 : (bytes < 13e6 ? 148e9 : 153e9));
-        return bytes / rate + 4e-6;
-    };
-    G_aq_spin = aq_rows ? agv_est((double)(aq_rows / NCHIP) * (D_ + 2.0)) : 0;
-    G_o_spin = o_cols ? agv_est((double)D_ * (o_cols / NCHIP + 2.0)) : 0;
-    G_diag = getenv("MIMO_NPU_DIAG") ? atoi(getenv("MIMO_NPU_DIAG")) : 0;
-    G_barpoll = getenv("MIMO_NPU_BARPOLL") ? atoi(getenv("MIMO_NPU_BARPOLL")) : 0; // 默认 memcpy 轮询 (BAR 直读已证伪)
+void init(const int* fds, const uint64_t* eoff) {
     ck(aclInit(nullptr), "aclInit");
     std::vector<std::thread> ths;
-    for (int c = 0; c < NCHIP; c++) ths.emplace_back([c, ctx] {
+    for (int c = 0; c < NCHIP; c++) ths.emplace_back([c] {
         Chip& ch = G_chips[c];
         ck(aclrtSetDevice(c), "SetDevice");
         ck(aclrtCreateContext(&ch.ctx, c), "CreateContext");
@@ -494,37 +286,6 @@ void init(const int* fds, const uint64_t* eoff, int aq_rows, int o_cols, const u
             ck(aclrtMemcpy(ch.d_hrep, sizeof(hr), hr, sizeof(hr), ACL_MEMCPY_HOST_TO_DEVICE), "hrep ones");
         }
         al(&ch.d_flag, 4096); // BAR 探测命中时 d_flag 会换成 blob 洞里的可见页, 此块留作回退
-        if (G_aq_rows) { // 注意力份额 (显存不够在 al 内直接报错退出)
-            int aq_rc = G_aq_rows / NCHIP;
-            al(&ch.d_aqw, (uint64_t)N_LAYER_ * aq_rc * D_);
-            al(&ch.d_aqsc, (uint64_t)N_LAYER_ * aq_rc * 2);
-            al(&ch.d_aqy, (uint64_t)aq_rc * 4);
-        }
-        if (G_o_cols) {
-            int o_kc = G_o_cols / NCHIP;
-            al(&ch.d_oww, (uint64_t)N_LAYER_ * D_ * o_kc);
-            al(&ch.d_osc, (uint64_t)N_LAYER_ * D_ * 2);
-            al(&ch.d_oy, (uint64_t)D_ * 4);
-        }
-        if (G_aq_rows || G_o_cols) {
-            al(&ch.d_ax, (uint64_t)D_ * 2);
-            ck(aclrtMallocHost((void**)&ch.ax_pin, (uint64_t)D_ * 2), "MallocHost ax");
-            ck(aclrtMallocHost((void**)&ch.aq_pin, (uint64_t)(G_aq_rows ? G_aq_rows / NCHIP : 1) * 4), "MallocHost aqy");
-            ck(aclrtMallocHost((void**)&ch.oy_pin, (uint64_t)D_ * 4), "MallocHost oy");
-        }
-        if (G_kv_y > 0) { // split-KV 分片 (容量精确公式 + 1024 对齐, 启动即全分配)
-            int64_t cc = kv_ccount(ctx, c);
-            ch.kv_cap = cc ? (cc + 1023) / 1024 * 1024 : 1024;
-            al(&ch.d_kvk, (uint64_t)10 * 8 * ch.kv_cap * 192);
-            al(&ch.d_kvks, (uint64_t)10 * 8 * ch.kv_cap * 2);
-            al(&ch.d_kvv, (uint64_t)10 * 8 * ch.kv_cap * 128);
-            al(&ch.d_kvvs, (uint64_t)10 * 8 * ch.kv_cap * 2);
-            al(&ch.d_kvpo, (uint64_t)64 * 2048 * 4);
-            al(&ch.d_kvpml, (uint64_t)64 * 32 * 4);
-            al(&ch.d_kvout, 66560);
-            al(&ch.d_kvup, 27424);
-            ck(aclrtMallocHost((void**)&ch.kvo_pin, 66560), "MallocHost kvo");
-        }
         for (int b = 0; b < 2; b++) {
             al(&ch.d_pfx[b], (uint64_t)PF_T * D_ * 2);
             al(&ch.d_pfmeta[b], PF_META_B);
@@ -544,8 +305,6 @@ void init(const int* fds, const uint64_t* eoff, int aq_rows, int o_cols, const u
     for (auto& t : ths) t.join();
     ck(aclrtSetCurrentContext(G_chips[0].ctx), "pfx ctx");
     for (int b = 0; b < 2; b++) ck(aclrtMallocHost((void**)&G_pfx_pin[b], (uint64_t)PF_T * D_ * 2), "MallocHost pfx"); // 共享 ACL pinned (跨芯全速)
-    if (G_aq_rows) ck(aclrtMallocHost((void**)&G_ax_pin, (uint64_t)D_ * 2), "MallocHost axsh");
-    if (G_kv_y > 0) ck(aclrtMallocHost((void**)&G_kvq_pin, 27424), "MallocHost kvq");
     if (!getenv("MIMO_NPU_NOBAR") && Bar::open_map()) { // doorbell 标志页探测
         int32_t seeds[NCHIP];
         for (int c = 0; c < NCHIP; c++) {
@@ -571,43 +330,7 @@ void init(const int* fds, const uint64_t* eoff, int aq_rows, int o_cols, const u
         }
     }
     load_all(fds, eoff);
-    attn_load(fds, qkv_off, o_off);
     G_npu_on = true;
-}
-
-// 入队一个注意力 gemv 回合 (which 0=qkv 行切 1=o 列切), 门铃 gate=done=seq
-void enqueue_agv(int c, int L, int which, int32_t seq) {
-    Chip& ch = G_chips[c];
-    if (which == 0) {
-        int aq_rc = G_aq_rows / NCHIP;
-        ck(ACLRT_LAUNCH_KERNEL(k_w8agv)(8, ch.st, (char*)ch.d_aqw + (uint64_t)L * aq_rc * D_, (char*)ch.d_aqsc + (uint64_t)L * aq_rc * 2, ch.d_ax, ch.d_aqy, aq_rc / 16, D_, ch.d_flag, seq, seq), "agv qkv");
-        return;
-    }
-    int o_kc = G_o_cols / NCHIP;
-    ck(ACLRT_LAUNCH_KERNEL(k_w8agv)(8, ch.st, (char*)ch.d_oww + (uint64_t)L * D_ * o_kc, (char*)ch.d_osc + (uint64_t)L * D_ * 2, ch.d_ax, ch.d_oy, D_ / 16, o_kc, ch.d_flag, seq, seq), "agv o");
-}
-
-void enqueue_kv(int c, int gl, int64_t nrows, int32_t ins_slot, int32_t seq) { // split-KV 扫描回合: k_kvdec (门铃) + k_kvmrg (完成)
-    Chip& ch = G_chips[c];
-    int64_t lk = (int64_t)gl * 8 * ch.kv_cap; // 层偏移 (行单位)
-    ck(ACLRT_LAUNCH_KERNEL(k_kvdec)(8, ch.st, (char*)ch.d_kvk + lk * 192, (char*)ch.d_kvks + lk * 2, (char*)ch.d_kvv + lk * 128, (char*)ch.d_kvvs + lk * 2,
-                                    ch.d_kvup, ch.d_kvpo, ch.d_kvpml, (int32_t)nrows, (int32_t)ch.kv_cap, ins_slot, ch.d_flag, seq, 0), "kvdec");
-    ck(ACLRT_LAUNCH_KERNEL(k_kvmrg)(8, ch.st, ch.d_kvpo, ch.d_kvpml, ch.d_kvout, (char*)ch.d_kvout + 65536, ch.d_flag, seq), "kvmrg");
-}
-
-void enqueue_agv2(int c, int L, int32_t seq_q, int32_t seq_o) { // qkv+o 两相合并 (省一次入队/派发)
-    Chip& ch = G_chips[c];
-    int aq_rc = G_aq_rows / NCHIP, o_kc = G_o_cols / NCHIP;
-    ck(ACLRT_LAUNCH_KERNEL(k_w8agv2)(8, ch.st,
-                                     (char*)ch.d_aqw + (uint64_t)L * aq_rc * D_, (char*)ch.d_aqsc + (uint64_t)L * aq_rc * 2, ch.d_aqy, aq_rc / 16, D_, seq_q,
-                                     (char*)ch.d_oww + (uint64_t)L * D_ * o_kc, (char*)ch.d_osc + (uint64_t)L * D_ * 2, ch.d_oy, D_ / 16, o_kc, seq_o,
-                                     ch.d_ax, ch.d_flag), "agv2");
-}
-
-void ring_seq(int c, int32_t seq) { // 数据 h2d 落地后敲铃
-    Chip& ch = G_chips[c];
-    if (ch.barf) *ch.barf = seq;
-    else ck(aclrtMemcpy(ch.d_flag, 4, &seq, 4, ACL_MEMCPY_HOST_TO_DEVICE), "ring");
 }
 
 
@@ -691,15 +414,6 @@ void worker_park() {
 
 double npu_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-void wait_done_attn(int c, int32_t seq, double spin) { // 注意力回合等完成: 贴身时钟自旋 + BAR 直读 (退回 memcpy 轮询)
-    Chip& ch = G_chips[c];
-    if (ch.barf) for (double tr = npu_now(); npu_now() - tr < spin;) {}
-    if (G_barpoll && ch.barf) {
-        for (int b = 0; b < 8; b++) while (ch.barf[16 + 16 * b] < seq) {}
-        return;
-    }
-    while (!poll_done(c, seq)) {}
-}
 
 void worker_main(int c) {
     ck(aclrtSetCurrentContext(G_chips[c].ctx), "worker ctx");
@@ -713,84 +427,20 @@ void worker_main(int c) {
         seen = g;
         Chip& ch = G_chips[c];
         int cnt = G_moe_cnt.load(std::memory_order_relaxed);
-        int aq = G_aq_rows ? 1 : 0, o = G_o_cols ? 1 : 0;
-        int aq_rc = G_aq_rows / NCHIP, o_kc = G_o_cols / NCHIP;
-        int64_t pos = G_tok_pos.load(std::memory_order_relaxed);
-        bool kva = G_kv_y > 0 && pos >= G_kv_t0; // 本 token kv 回合是否激活
-        int64_t kv_n = kva ? kv_ccount(pos + 1, c) : 0;
-        int kv_ow = kva ? kv_owner(pos) : -2;
-        int32_t kv_ins = (kva && kv_ow == c) ? (int32_t)(kv_n - 1) : -1;
         int32_t base = ch.seq, s = 0;
-        int gl = 0;
-        for (int L = 0; L < N_LAYER_; L++) { // 整 token 预下发: 每层 [qkv][kv][o][ffn] 回合, 流内顺序 = 发布顺序
-            bool kvl = kva && KV_GBL[L];
-            if (aq && o && !kvl) { enqueue_agv2(c, L, base + s + 1, base + s + 2); s += 2; }
-            else {
-                if (aq) enqueue_agv(c, L, 0, base + ++s);
-                if (kvl) { s++; enqueue_kv(c, gl, kv_n, kv_ins, base + s); }
-                if (o) enqueue_agv(c, L, 1, base + ++s);
-            }
-            if (KV_GBL[L]) gl++;
-            if (L >= 1 && L <= cnt) { s++; enqueue_layer(c, base + s, base + s); }
-        }
+        for (int L = 1; L <= cnt; L++) { s++; enqueue_layer(c, base + s, base + s); } // 整 token 预下发
         ch.seq = base + s;
         int ridx = 0;
         s = 0;
-        for (int L = 0; L < N_LAYER_; L++) {
-            if (aq) {
-                s++;
-                double t0 = c == 0 && G_diag ? npu_now() : 0;
-                while (G_pub.load(std::memory_order_acquire) < ridx) {}
-                double t1 = c == 0 && G_diag ? npu_now() : 0;
-                ck(aclrtMemcpy(ch.d_ax, (uint64_t)D_ * 2, G_ax_sh, (uint64_t)D_ * 2, ACL_MEMCPY_HOST_TO_DEVICE), "ax h2d"); // G_ax_sh = 共享 ACL pinned, 免 staging
-                ring_seq(c, base + s);
-                double t2 = c == 0 && G_diag ? npu_now() : 0;
-                wait_done_attn(c, base + s, G_aq_spin);
-                double t3 = c == 0 && G_diag ? npu_now() : 0;
-                ck(aclrtMemcpy(ch.aq_pin, (uint64_t)aq_rc * 4, ch.d_aqy, (uint64_t)aq_rc * 4, ACL_MEMCPY_DEVICE_TO_HOST), "aqy d2h");
-                if (G_diag) G_aqc_t[c] = npu_now();
-                G_collect.fetch_add(1, std::memory_order_release);
-                if (c == 0 && G_diag) {
-                    double t4 = npu_now();
-                    G_aq_t[0] += t1 - t0; G_aq_t[1] += t2 - t1; G_aq_t[2] += t3 - t2; G_aq_t[3] += t4 - t3;
-                    if (++G_aq_tn % (70 * 32) == 0) fprintf(stderr, "🔬 aq 回合(芯0 均值 µs): 等发布 %.1f 上传+铃 %.1f 自旋+poll %.1f 回读 %.1f\n", G_aq_t[0] / G_aq_tn * 1e6, G_aq_t[1] / G_aq_tn * 1e6, G_aq_t[2] / G_aq_tn * 1e6, G_aq_t[3] / G_aq_tn * 1e6);
-                }
-                ridx++;
-            }
-            if (kva && KV_GBL[L]) { // kv 扫描回合: 上传 qpkt (+属主行) -> 铃 -> 等 -> 回收芯级 (o, M, L)
-                s++;
-                while (G_pub.load(std::memory_order_acquire) < ridx) {}
-                uint64_t up = 24832 + (kv_ow == c ? 2592 : 0);
-                ck(aclrtMemcpy(ch.d_kvup, up, G_kvq_sh, up, ACL_MEMCPY_HOST_TO_DEVICE), "kv h2d");
-                ring_seq(c, base + s);
-                double est = (double)kv_n * 2592.0 / 70e9 + 6e-6;
-                if (ch.barf) for (double tr = npu_now(); npu_now() - tr < est;) {}
-                while (!poll_done(c, base + s)) {}
-                ck(aclrtMemcpy(ch.kvo_pin, 66560, ch.d_kvout, 66560, ACL_MEMCPY_DEVICE_TO_HOST), "kvo d2h");
-                G_collect.fetch_add(1, std::memory_order_release);
-                ridx++;
-            }
-            if (o) {
-                s++;
-                while (G_pub.load(std::memory_order_acquire) < ridx) {}
-                memcpy(ch.ax_pin, G_ox_sh + (uint64_t)c * o_kc * 2, (uint64_t)o_kc * 2);
-                ck(aclrtMemcpy(ch.d_ax, (uint64_t)o_kc * 2, ch.ax_pin, (uint64_t)o_kc * 2, ACL_MEMCPY_HOST_TO_DEVICE), "ox h2d");
-                ring_seq(c, base + s);
-                wait_done_attn(c, base + s, G_o_spin);
-                ck(aclrtMemcpy(ch.oy_pin, (uint64_t)D_ * 4, ch.d_oy, (uint64_t)D_ * 4, ACL_MEMCPY_DEVICE_TO_HOST), "oy d2h");
-                G_collect.fetch_add(1, std::memory_order_release);
-                ridx++;
-            }
-            if (L >= 1 && L <= cnt) {
-                s++;
-                while (G_pub.load(std::memory_order_acquire) < ridx) {} // 等 main 发布本层数据 (热自旋)
-                upload_ring(c, L - 1, G_slots_sh, G_wv_sh, G_repaux_sh, base + s);
-                if (ch.barf) for (double tr = npu_now(); npu_now() - tr < 90e-6;) {} // 链 ~119µs: 前段纯时钟自旋, 不去挤邻芯传输
-                while (!poll_done(c, base + s)) {}
-                ck(aclrtMemcpy(ch.y_pin, D_ * 4, ch.d_y, D_ * 4, ACL_MEMCPY_DEVICE_TO_HOST), "worker d2h");
-                G_collect.fetch_add(1, std::memory_order_release);
-                ridx++;
-            }
+        for (int L = 1; L <= cnt; L++) {
+            s++;
+            while (G_pub.load(std::memory_order_acquire) < ridx) {} // 等 main 发布本层数据 (热自旋)
+            upload_ring(c, L - 1, G_slots_sh, G_wv_sh, G_repaux_sh, base + s);
+            if (ch.barf) for (double tr = npu_now(); npu_now() - tr < 90e-6;) {} // 链 ~119µs: 前段纯时钟自旋, 不去挤邻芯传输
+            while (!poll_done(c, base + s)) {}
+            ck(aclrtMemcpy(ch.y_pin, D_ * 4, ch.d_y, D_ * 4, ACL_MEMCPY_DEVICE_TO_HOST), "worker d2h");
+            G_collect.fetch_add(1, std::memory_order_release);
+            ridx++;
         }
     }
 }
@@ -859,10 +509,9 @@ void pf_join_upto(uint64_t k) { while (G_pfl_done.load(std::memory_order_acquire
 
 void start_workers() { for (int c = 0; c < NCHIP; c++) { G_workers.emplace_back(worker_main, c); G_workers.back().detach(); G_workers.emplace_back(pf_worker, c); G_workers.back().detach(); } }
 int G_pub_cnt = 0; // main 线程本 token 已发布回合数 (worker 侧按 ridx 对齐)
-void start_token(int moe_cnt, int64_t pos) {
+void start_token(int moe_cnt) {
     if (!G_run.load(std::memory_order_relaxed)) workers_run(true);
     G_moe_cnt.store(moe_cnt, std::memory_order_relaxed);
-    G_tok_pos.store(pos, std::memory_order_relaxed);
     G_pub.store(-1, std::memory_order_relaxed);
     G_collect.store(0, std::memory_order_relaxed);
     G_pub_cnt = 0;
@@ -873,21 +522,6 @@ int publish(int m, const int* eids, const float* wv, const uint8_t* repaux) { //
     memcpy(G_slots_sh, eids, sizeof(G_slots_sh));
     memcpy(G_wv_sh, wv, sizeof(G_wv_sh));
     G_repaux_sh = repaux;
-    G_pub.store(G_pub_cnt, std::memory_order_release);
-    return G_pub_cnt++;
-}
-int publish_ax(const uint8_t* x16) { // qkv 回合: x f16 [6144]
-    G_ax_sh = x16;
-    G_pub.store(G_pub_cnt, std::memory_order_release);
-    return G_pub_cnt++;
-}
-int publish_ox(const uint8_t* ox16) { // o 回合: attn_out 尾段 f16 [o_cols]
-    G_ox_sh = ox16;
-    G_pub.store(G_pub_cnt, std::memory_order_release);
-    return G_pub_cnt++;
-}
-int publish_kv(const uint8_t* qpkt) { // kv 扫描回合: qpkt = q A8 面板 + 当前行
-    G_kvq_sh = qpkt;
     G_pub.store(G_pub_cnt, std::memory_order_release);
     return G_pub_cnt++;
 }
