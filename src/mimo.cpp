@@ -4,11 +4,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -66,6 +68,10 @@ vector<int> G_lfd; // 70 个层文件 fd (专家流式读)
 vector<uint64_t> G_eoff; // 专家绝对偏移 [69][384][9]
 int s_route[N_MOE][TOPK]; // 最近一个 token 的路由 (dbg)
 float s_rw[N_MOE][TOPK];
+std::atomic<int> G_gen_cancel{0}; // 生成引擎取消标志 (mimo_prefill 的 chunk 间与 decode 每 token 检查; 直接调用时恒为 0)
+const int* G_mm_pos = nullptr; // 媒体 embedding 注入 (mimo_generate 设置): prompt 内各占位 token 的绝对位置 (升序)
+const float* G_mm_embd = nullptr; // 对应的 f32 行 (G_mm_n, D); 缓冲由 python 持有, prefill 结束即清 (gen_run)
+int G_mm_n = 0;
 // prefill 批量 (chunk <= PF_T): 跨 chunk 错层流水 (glm v18 方案), 残差 P_x 与 NPU 在读的 host 缓冲按 chunk 双份, 其余为 front 内瞬态 (流内序安全)
 CUdeviceptr P_toks = 0, P_xh = 0, P_qkv = 0, P_att = 0, P_aout = 0, P_xh2 = 0, P_g = 0, P_u = 0, P_h16 = 0, P_fout = 0, P_gate = 0, P_ynpu = 0;
 CUdeviceptr P_x[2] = {};
@@ -349,6 +355,14 @@ void pf_route_meta(const PfCtx& c, int m, int T) {
 void pf_begin(const PfCtx& c, const int* toks) { // P_toks 单份: 入队后即被 embed 消费 (流内序)
     Cu::h2d(P_toks, toks, (uint64_t)c.T * 4);
     Cu::launch(F_embed_pf, c.T, 1, 256, G_embed, P_toks, P_x[c.bi], D);
+    if (!G_mm_n) return;
+    const int* end = G_mm_pos + G_mm_n; // 媒体 embedding 覆盖本 chunk 内的占位行 (与 embed kernel 同流, 顺序安全); 连续 run 合并成一次 h2d
+    for (const int* p = std::lower_bound(G_mm_pos, end, c.p0); p < end && *p < c.p0 + c.T;) {
+        const int* q = p;
+        while (q + 1 < end && q[1] == q[0] + 1 && q[1] < c.p0 + c.T) q++;
+        Cu::ck(cuMemcpyHtoDAsync(P_x[c.bi] + (uint64_t)(*p - c.p0) * D * 4, G_mm_embd + (uint64_t)(p - G_mm_pos) * D, (uint64_t)(q - p + 1) * D * 4, Cu::G_stream), "mm h2d");
+        p = q + 1;
+    }
 }
 
 // 一层的 GPU 段 (attn 链 + 残差; moe 层再加路由分数 d2h + CPU 路由 + meta), 不含 NPU dispatch/join
@@ -666,6 +680,7 @@ void mimo_prefill(const int* toks, int n, float* out_logits) {
     if (G_pos + n > G_ctx) { fprintf(stderr, "❌ 超出 KV 容量 %d (MIMO_CTX 可调)\n", G_ctx); _Exit(1); }
     int done = 0, lastT = 0, lastbi = 0;
     while (done < n) {
+        if (G_gen_cancel.load()) { Cu::sync(); return; } // 引擎取消 (out_logits 不写, gen_run 不会再用)
         int T1 = n - done < Npu::PF_T ? n - done : Npu::PF_T;
         int T2 = G_pf_pipe ? (n - done - T1 < Npu::PF_T ? n - done - T1 : Npu::PF_T) : 0;
         prefill_pair(toks + done, T1, T2 ? toks + done + T1 : nullptr, T2);
@@ -791,5 +806,276 @@ void mimo_dbg_kvraw(int L, int pos, uint8_t* q, uint16_t* sc) { // 原始 Q8_0 �
     Cu::d2h(sc, G_ks + (G_kvoff[L] + slot) * (KV_H * HD / 32) * 2, (KV_H * HD / 32) * 2);
     Cu::d2h(sc + KV_H * HD / 32, G_vs + (G_kvoff[L] + slot) * (KV_H * VHD / 32) * 2, (KV_H * VHD / 32) * 2);
 }
+
+} // extern "C"
+
+// ==== 采样 (结构与 glm5.3-mixed 相同, 全 host 实现) ====
+namespace {
+
+const int N_TEXT = 151643; // 普通文本 token [0, N_TEXT); 之后是控制 token (added tokens 到 151674, 再往后是 lm_head 补齐, 不可采样)
+const int TOK_THINK = 151667, TOK_THINK_END = 151668; // <think> </think>
+const int EOS0 = 151643, EOS1 = 151645, EOS2 = 151672; // 官方 generation_config eos: <|endoftext|> <|im_end|> <|mimo_audio_eod|>
+uint64_t G_rng = 0x853c49e6748fea9bULL; // 采样 RNG (splitmix64, 与 glm/qwen 相同)
+vector<float> G_swork; // 采样工作区 (logits 副本), 以下都是一次性分配
+vector<int> G_sidx;
+vector<uint8_t> G_sseen;
+vector<double> G_sprob; // 按 token id 存的未归一化概率
+vector<int> G_scand; // 快路径候选 / 扫描缓冲
+vector<double> G_spfx; // 抽样前缀和
+
+uint64_t rng_next() { // splitmix64
+    uint64_t z = (G_rng += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+// 降序候选上完成 top_p / min_p / 抽样: 保留首次累计达到 top_p 的最小前缀 (越过边界的那个也保留),
+// min_p 截掉 < min_p * 最大概率的后缀 (至少留 1 个), 然后前缀和 + 总量内随机数 + 二分查找
+int pick_sorted(const int* cand, int n, const double* e, double norm, float top_p, float min_p) {
+    int keep = n;
+    if (top_p < 1.0f) {
+        double cum = 0;
+        for (int i = 0; i < n; i++) {
+            cum += e[cand[i]] / norm;
+            if (cum >= top_p) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    if (min_p > 0)
+        while (keep > 1 && e[cand[keep - 1]] < min_p * e[cand[0]]) keep--;
+    double* ps = G_spfx.data();
+    double acc = 0;
+    for (int i = 0; i < keep; i++) {
+        acc += e[cand[i]];
+        ps[i] = acc;
+    }
+    double r = (rng_next() >> 11) * 0x1p-53 * acc; // [0, acc) 均匀
+    int k = (int)(std::upper_bound(ps, ps + keep, r) - ps);
+    return cand[k < keep ? k : keep - 1];
+}
+
+} // namespace
+
+extern "C" {
+
+void mimo_seed(uint64_t seed) { G_rng = seed; }
+int mimo_ctx() { return G_ctx; }
+
+// 采样: 可采样集合 = (allow_text 时) 普通文本 [0, 151643) + spec 里的 ns 个特殊 token (调用方按思考状态给出)
+// 过滤语义与顺序按 HF transformers: presence_penalty (OpenAI 语义) -> temperature -> top_k -> top_p -> min_p, 归一化后抽样
+// 快路径 (默认参数形态): 一遍扫描拿文本段 max + top-64 候选 (阈值过滤 + 延迟压缩), 第二遍 exp 求总量 (~2ms);
+// 候选质量 >= top_p * 总量时 top_p 边界必在候选内, 与全量路径逐位一致 (同一 double 求和顺序); 不成立或非默认参数形态走全量路径 (全排序, 语义基准)
+int mimo_sample_spec(const float* logits, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, const int* spec, int ns, int allow_text) {
+    const int TOPC = 64, CBUF = 4096;
+    if (G_swork.empty()) {
+        G_swork.resize(VOCAB);
+        G_sidx.resize(VOCAB);
+        G_sseen.assign(VOCAB, 0);
+        G_sprob.resize(VOCAB);
+        G_scand.resize(VOCAB);
+        G_spfx.resize(VOCAB);
+    }
+    if (temperature <= 0 && presence_penalty == 0) { // 贪心 (并列取 id 小的)
+        int best = allow_text ? 0 : spec[0];
+        if (allow_text)
+            for (int i = 1; i < N_TEXT; i++)
+                if (logits[i] > logits[best]) best = i;
+        for (int j = 0; j < ns; j++)
+            if (logits[spec[j]] > logits[best]) best = spec[j];
+        return best;
+    }
+    double* e = G_sprob.data();
+    int* cand = G_scand.data();
+    if (allow_text && temperature > 0 && presence_penalty == 0 && top_p < 1.0f && top_k <= TOPC) {
+        float mx = logits[0];
+        int nb = 0;
+        float thr = -1e30f;
+        for (int i = 0; i < N_TEXT; i++) { // top-64 扫描: 比当前第 64 名大才收集, 攒满 CBUF 压缩一次; 顺带拿 max
+            if (logits[i] > mx) mx = logits[i];
+            if (logits[i] <= thr) continue;
+            cand[nb++] = i;
+            if (nb < CBUF) continue;
+            std::nth_element(cand, cand + TOPC - 1, cand + nb, [&](int a, int b) { return logits[a] > logits[b]; });
+            thr = logits[cand[TOPC - 1]];
+            nb = TOPC;
+        }
+        if (nb > TOPC) {
+            std::nth_element(cand, cand + TOPC - 1, cand + nb, [&](int a, int b) { return logits[a] > logits[b]; });
+            nb = TOPC;
+        }
+        for (int j = 0; j < ns; j++)
+            if (logits[spec[j]] > mx) mx = logits[spec[j]];
+        double S = 0; // 总量: 与全量路径同一顺序的 double 逐项求和 (文本升序 + spec), 逐位一致
+        for (int i = 0; i < N_TEXT; i++) S += std::exp((double)(logits[i] - mx) / temperature);
+        for (int j = 0; j < ns; j++) {
+            cand[nb++] = spec[j];
+            S += std::exp((double)(logits[spec[j]] - mx) / temperature);
+        }
+        double sc = 0;
+        for (int i = 0; i < nb; i++) {
+            e[cand[i]] = std::exp((double)(logits[cand[i]] - mx) / temperature);
+            sc += e[cand[i]];
+        }
+        std::sort(cand, cand + nb, [&](int a, int b) { return e[a] > e[b]; });
+        if (top_k > 0) { // top_k <= 64 必然被候选覆盖, 截断后在截断集合内归一化 (HF 语义), 天然精确
+            if (top_k < nb) nb = top_k;
+            double norm = 0;
+            for (int i = 0; i < nb; i++) norm += e[cand[i]];
+            return pick_sorted(cand, nb, e, norm, top_p, min_p);
+        }
+        if (sc >= top_p * S) return pick_sorted(cand, nb, e, S, top_p, min_p);
+        // 候选质量不够, 掉到全量路径
+    }
+    // 全量路径: 拷贝 + 惩罚 + 全排序 (非默认参数形态 / 候选不够时)
+    float* l = G_swork.data();
+    memcpy(l, logits, (uint64_t)VOCAB * sizeof(float));
+    if (presence_penalty != 0 && hist) { // 出现过的 token 一次性减 presence_penalty
+        for (int i = 0; i < n_hist; i++) {
+            int t = hist[i];
+            if (t < 0 || t >= VOCAB || G_sseen[t]) continue;
+            G_sseen[t] = 1;
+            l[t] -= presence_penalty;
+        }
+        for (int i = 0; i < n_hist; i++)
+            if (hist[i] >= 0 && hist[i] < VOCAB) G_sseen[hist[i]] = 0;
+    }
+    int* idx = G_sidx.data();
+    int m = 0;
+    if (allow_text)
+        for (int i = 0; i < N_TEXT; i++) idx[m++] = i;
+    for (int j = 0; j < ns; j++) idx[m++] = spec[j];
+    if (temperature <= 0) return *std::max_element(idx, idx + m, [&](int a, int b) { return l[a] < l[b]; }); // 带惩罚的贪心, 相同取 id 小的
+    if (top_k > 0 && top_k < m) { // top_k 截断 (HF 顺序: 在 top_p 之前)
+        std::nth_element(idx, idx + top_k, idx + m, [&](int a, int b) { return l[a] > l[b]; });
+        m = top_k;
+    }
+    float mx = l[idx[0]];
+    for (int i = 1; i < m; i++)
+        if (l[idx[i]] > mx) mx = l[idx[i]];
+    double sum = 0;
+    for (int i = 0; i < m; i++) {
+        e[idx[i]] = std::exp((double)(l[idx[i]] - mx) / temperature);
+        sum += e[idx[i]];
+    }
+    std::sort(idx, idx + m, [&](int a, int b) { return e[a] > e[b]; });
+    return pick_sorted(idx, m, e, sum, top_p, min_p);
+}
+
+int mimo_sample(const float* logits, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, int phase) {
+    // 兼容入口: phase 0 正文 (文本 + 三个结束 token), 1 思考前 (只允许 <think>), 2 思考中 (文本 + </think>, 不能直接结束)
+    int spec[3], ns = 0, allow_text = 1;
+    if (phase == 1) { spec[ns++] = TOK_THINK; allow_text = 0; }
+    else if (phase == 2) spec[ns++] = TOK_THINK_END;
+    else {
+        spec[ns++] = EOS0;
+        spec[ns++] = EOS1;
+        spec[ns++] = EOS2;
+    }
+    return mimo_sample_spec(logits, temperature, top_k, top_p, min_p, presence_penalty, hist, n_hist, spec, ns, allow_text);
+}
+
+} // extern "C"
+
+// ==== 生成引擎 (与 glm5.3-mixed 的队列结构相同, 单序列, 无 wasm/工具/前缀缓存): mimo_generate 把任务交给常驻生成线程 (prefill + decode + 采样),
+// token 写进队列, 每 token 无 python 调用; mimo_next 阻塞取一批 (返回 0 = 生成结束且队列已取完); mimo_cancel 取消 ====
+namespace {
+
+std::thread G_gen_th; // 常驻生成线程 (首次 mimo_generate 启动, 之后一直循环等任务)
+std::mutex G_gq_mu;
+std::condition_variable G_gq_cv;
+vector<int> G_gq; // 生成 token 队列 (单调追加, G_gq_rd 是读指针, 每次生成开始时清空)
+size_t G_gq_rd = 0;
+bool G_gen_done = true;
+bool G_gen_job = false; // 有待运行的生成任务 (参数在 G_ga / G_gen_toks)
+struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, max_new; } G_ga; // think: 0 正文 1 思考前 2 思考中
+vector<int> G_gen_toks; // 本次生成的 prompt
+vector<int> G_gen_out; // 本次生成的输出 (presence_penalty 的 hist)
+vector<float> G_gen_lg; // 生成线程的 logits 缓冲
+
+void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次); 每次都是全新对话
+    G_pos = 0;
+    if (G_gen_lg.empty()) G_gen_lg.resize(VOCAB);
+    mimo_prefill(G_gen_toks.data(), (int)G_gen_toks.size(), G_gen_lg.data());
+    G_mm_n = 0; // 媒体注入只发生在 prefill; python 的缓冲之后可能失效, 立即清
+    G_gen_out.clear();
+    int phase = G_ga.think;
+    while ((int)G_gen_out.size() < G_ga.max_new && !G_gen_cancel.load()) {
+        int spec[3], ns = 0, allow_text = 1; // 当前位置的可采样集合 (思考状态机): 结构是硬保证
+        if (phase == 1) { spec[ns++] = TOK_THINK; allow_text = 0; } // 思考模式第一个 token 固定 <think> (与模板历史轮次的还原逐 token 对应)
+        else if (phase == 2) spec[ns++] = TOK_THINK_END; // 思考中不能直接结束
+        else {
+            spec[ns++] = EOS0;
+            spec[ns++] = EOS1;
+            spec[ns++] = EOS2;
+        }
+        int t = mimo_sample_spec(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), spec, ns, allow_text);
+        if (phase == 1) phase = 2;
+        else if (phase == 2 && t == TOK_THINK_END) phase = 0;
+        G_gen_out.push_back(t);
+        {
+            std::lock_guard<std::mutex> lk(G_gq_mu);
+            G_gq.push_back(t);
+        }
+        G_gq_cv.notify_all();
+        if (t == EOS0 || t == EOS1 || t == EOS2) break; // 结束 token (只在 phase 0 可采样)
+        mimo_step(t, G_gen_lg.data());
+    }
+    if (Npu::G_npu_on) Npu::workers_run(false); // 请求结束: NPU worker 停靠, 空闲不烧 CPU
+}
+
+void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(G_gq_mu);
+            G_gq_cv.wait(lk, [] { return G_gen_job; });
+            G_gen_job = false;
+        }
+        gen_run();
+        std::lock_guard<std::mutex> lk(G_gq_mu);
+        G_gen_done = true;
+        G_gq_cv.notify_all();
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+void mimo_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new,
+                   const int* mm_pos, const float* mm_embd, int mm_n) {
+    // think: 0 正文模式 (不思考 / 正文续写), 1 思考模式从头 (先出 <think>), 2 思考中续写; 结束 token / 思考规则和采样都在 C++ 里
+    // mm_pos/mm_embd: 媒体占位 token 的绝对位置 (升序) 与 f32 embedding 行 (mm_n, D), prefill 时覆盖 embed 查表结果;
+    // 两个缓冲不拷贝 (可能很大), 调用方 (mimo.py generate) 必须持有到生成结束; 不用传 0/空
+    {
+        std::unique_lock<std::mutex> lk(G_gq_mu);
+        G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
+        G_rng = seed;
+        G_gen_cancel.store(0);
+        G_gen_toks.assign(toks, toks + n);
+        G_mm_pos = mm_pos;
+        G_mm_embd = mm_embd;
+        G_mm_n = mm_n;
+        G_ga = {temperature, top_p, min_p, presence_penalty, top_k, think, max_new};
+        G_gq.clear();
+        G_gq_rd = 0;
+        G_gen_done = false;
+        G_gen_job = true;
+    }
+    G_gq_cv.notify_all();
+    if (!G_gen_th.joinable()) G_gen_th = std::thread(gen_loop); // 首次启动常驻线程
+}
+
+int mimo_next(int* buf, int cap) {
+    std::unique_lock<std::mutex> lk(G_gq_mu);
+    G_gq_cv.wait(lk, [] { return G_gq_rd < G_gq.size() || G_gen_done; });
+    int m = 0;
+    while (m < cap && G_gq_rd < G_gq.size()) buf[m++] = G_gq[G_gq_rd++];
+    return m; // 0 = 生成结束
+}
+
+void mimo_cancel() { G_gen_cancel.store(1); }
 
 } // extern "C"

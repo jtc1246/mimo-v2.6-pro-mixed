@@ -1,12 +1,17 @@
-# libmimo.so 的 ctypes 包装 (里程碑1: decode + dbg 导出)
+# libmimo.so 的 ctypes 包装: dbg 导出 + 生成引擎 (mimo_generate: prefill + decode + 采样在 C++ 后台线程,
+# token 写进队列, python 只用 mimo_next 阻塞批量取, 每 token 没有 python 调用; 提前 close (客户端断开) 时 mimo_cancel 取消)
 import ctypes
 import os
+import sys
+import time
 import numpy as np
 
 N_LAYER = 70
 D = 6144
 VOCAB = 152576
 TOPK = 8
+EOS_IDS = (151643, 151645, 151672) # 官方 generation_config eos: <|endoftext|> <|im_end|> <|mimo_audio_eod|>
+THINK, THINK_END = 151667, 151668 # <think> </think>
 
 _dir = os.path.dirname(os.path.abspath(__file__))
 _lib = ctypes.CDLL(os.path.join(_dir, "src/cmake_build/libmimo.so"))
@@ -16,6 +21,10 @@ _lib.mimo_step_dbg.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
 _lib.mimo_dbg_kvrow.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
 _lib.mimo_dbg_route.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)]
 _lib.mimo_pos.restype = ctypes.c_int
+_lib.mimo_ctx.restype = ctypes.c_int
+_lib.mimo_generate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+_lib.mimo_next.restype = ctypes.c_int
+_lib.mimo_next.argtypes = [ctypes.c_void_p, ctypes.c_int]
 
 def init(path=None, gpu=0):
     path = path or os.environ.get("MIMO_MODELS", "/mnt/tmp/mimo_int2_final")
@@ -73,3 +82,39 @@ def route(m):  # 最近 token 层 m+1 的路由: (ids[8], w[8])
     w = np.empty(TOPK, dtype=np.float32)
     _lib.mimo_dbg_route(m, ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int)), w.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
     return ids, w
+
+def ctx():
+    return _lib.mimo_ctx()
+
+def generate(prompt_tokens, max_new_tokens, *, think, seed, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0, mm_pos=None, mm_embd=None):
+    # 生成器: 逐个返回新 token id; 每次调用都是全新对话 (C++ 内部重置)
+    # 采样默认值是 MiMo 官方推荐 (temperature 1.0, top_p 0.95), 其余中性关闭
+    # think: 0 正文模式 (不思考 / 正文续写), 1 思考模式从头 (第一个 token 固定 <think>), 2 思考中续写; 结束 token / 思考规则和采样都在 C++ 里
+    # mm_pos/mm_embd: 媒体占位 token 的绝对位置 (int32 升序) 与 f32 embedding (n, 6144), prefill 时覆盖 embed 查表; C++ 不拷贝, 本生成器持有引用到结束
+    t0 = time.time()
+    ids = np.asarray(prompt_tokens, dtype=np.int32)
+    mm_n = 0 if mm_pos is None else len(mm_pos)
+    if mm_n:
+        mm_pos = np.ascontiguousarray(mm_pos, dtype=np.int32)
+        mm_embd = np.ascontiguousarray(mm_embd, dtype=np.float32)
+        assert mm_embd.shape == (mm_n, D)
+    _lib.mimo_generate(ids.ctypes.data, len(ids), temperature, top_k, top_p, min_p, presence_penalty, seed, think, max_new_tokens,
+                       mm_pos.ctypes.data if mm_n else None, mm_embd.ctypes.data if mm_n else None, mm_n)
+    buf = (ctypes.c_int * 256)()
+    n, t1 = 0, None
+    try:
+        while True:
+            k = _lib.mimo_next(buf, 256)
+            if not k:
+                break
+            if t1 is None:
+                t1 = time.time()
+                print(f"ℹ️ prefill {len(ids)} tokens + 第一个 token, {t1 - t0:.2f}s", file=sys.stderr, flush=True)
+            n += k
+            yield from buf[:k]
+    finally:
+        _lib.mimo_cancel()  # 正常结束时无效果 (标志在下一次 mimo_generate 重置)
+        while _lib.mimo_next(buf, 256):  # 排空队列, 之后才能开始下一次生成
+            pass
+        if t1 is not None:
+            print(f"ℹ️ decode {n} tokens, {time.time() - t1:.2f}s, {n / max(time.time() - t1, 1e-9):.2f} tok/s", file=sys.stderr, flush=True)

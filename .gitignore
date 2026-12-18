@@ -10,3 +10,12 @@ tests/probe_tc
 src/ptxas_v.txt
 tests/probe_tc_clk.txt
 tests/probe_tc_out.txt
+tools/ffmpeg*
+tests/mm_media/
+tests/mm_cache_tmp/
+tests/cache_tmp/
+tests/tokdb_tmp/
+tests/tokdb_cont_tmp/
+tests/probe_gemv
+tests/probe_l2pf
+tests/probe_attnchain

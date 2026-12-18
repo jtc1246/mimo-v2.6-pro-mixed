@@ -1,0 +1,80 @@
+# OpenAI 兼容服务 (server.py)
+
+python 侧三个文件 (都在仓库根): `mimo_tok.py` (自实现 tokenizer) + `mimo.py` (libmimo.so 的 ctypes 包装) + `server.py` (HTTP 服务)。整体结构与 [glm5.3-mixed](https://github.com/jtc1246/glm5.3-mixed) / [qwen3.8_27b_reference](https://github.com/jtc1246/qwen3.8_27b_reference) 的 server 相同, 本文只写 MiMo 的差异和要点。
+
+## 1. 启动与参数
+
+```bash
+source $CANN_HOME/set_env.sh && python -u server.py [参数]
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--model-dir` | `$MIMO_MODELS` (或 /mnt/tmp/mimo_int2_final) | 引擎权重目录 (mimo_int2_aff_v1 checkpoint) |
+| `--hf-dir` | `$MIMO_DIR` (或 /mnt/tmp/mimo_v26_pro_mopd) | 官方 HF 仓库目录 (tokenizer + modeling + 多模态塔权重 + audio_tokenizer/) |
+| `--tokenizer` | `<hf-dir>/tokenizer.json` | tokenizer.json |
+| `--host` / `--port` | 0.0.0.0 / 8000 | port 0 表示自动分配, 实际端口见启动完成日志 |
+| `--gpu` | 0 | CUDA GPU 编号 (引擎与多模态塔同卡) |
+| `--ctx` | 引擎默认 (1048576) | 最大上下文 (prompt + 输出), 即 MIMO_CTX |
+| `--model-name` | mimo-v2.6-pro | 对外模型名; 请求里的 model 不校验 |
+| `--cache-dir` | 不启用 | 缓存目录: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/); 磁盘前缀缓存还没做, 以后也放这里 |
+| `--no-multimodal` | 关 | 整体关闭多模态 (图片/视频/音频三个一起): 塔权重不加载, 请求带媒体直接 400 |
+
+推理引擎是单序列全局状态, 请求用全局锁串行, 并发请求在 python 排队 (流式请求先回响应头, 排队不会超时)。生成是 glm/qwen 那样的队列结构 (单序列版): `mimo_generate` 启动 C++ 后台线程 (prefill + decode + 采样), token 写进队列, python 只用 `mimo_next` 阻塞批量取 (**每 token 没有 python 调用**); 客户端断开时 `mimo_cancel` 取消, prefill 的 chunk 之间和 decode 的每个 token 处都检查。
+
+接口: `POST /v1/chat/completions` (或 /chat/completions), `GET /v1/models`, `GET /health`。
+
+## 2. 请求字段
+
+支持: `messages` (role: system / developer / user / assistant, content 字符串或分段列表: text / image_url / video_url / input_audio), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking` (也接受放在 `chat_template_kwargs` 里; `reasoning_effort` 只接受 none / minimal 表示关闭思考, 其它值 400 — 本模型没有 effort)。其余字段忽略。
+
+**不支持** (带了直接 400): 函数调用 (`tools` / 消息里的 `tool_calls` / tool 消息)、自定义采样 (`sampler_cpp` / `sample_options`)、媒体分段上的 `fps` / `media_resolution` 字段 (见第 3 节)。磁盘前缀缓存未实现, usage 里没有 cached_tokens 等字段。
+
+采样默认值是 MiMo 官方 (generation_config / README Recommended sampling): temperature 1.0, top_p 0.95 (top_k / min_p / presence_penalty 关闭)。采样在 C++ 里 (`mimo_sample_spec`), 过滤语义与顺序按 HF transformers: presence_penalty → temperature → top_k → top_p → min_p; 可采样集合 = 普通文本 [0, 151643) + 当前状态的特殊 token (见下); 其余控制 token 不参与采样。结束 token 按官方 generation_config 三个: `<|endoftext|>` `<|im_end|>` `<|mimo_audio_eod|>`。
+
+采样实现: 快路径 ~0.6ms/token, 全 host — 一遍扫描拿文本段 max + top-64 候选 (阈值过滤 + 延迟压缩), 第二遍 exp 求总量 (与全量路径同一 double 求和顺序); 候选质量 ≥ top_p×总量时 top_p 边界必在候选内, 与全量路径**逐位一致** (tests/test_sample.py, 3000 seed x 8 种形态全部 0 差异)。presence_penalty≠0 / top_k>64 / top_p≥1 / 候选不够时走全量路径 (全排序 ~12ms, 语义基准)。没有 glm 那样的 GPU 统计 (k_lstat), 以后要压这 0.6ms 再移植。
+
+### thinking 与思考状态机
+
+官方模板的生成提示是 `<|im_start|>assistant\n` — 开 thinking 时 **`<think>` 由模型自己生成** (与 glm/qwen 的 `<think>` 在 prompt 里不同)。本服务用采样状态机把它定成硬保证:
+
+- 思考前 (第一个 token): 只允许 `<think>` (151667)
+- 思考中: 文本 + `</think>` (思考中不能直接结束)
+- `</think>` 之后 (正文): 文本 + 三个结束 token
+
+这样思考轮的输出一定是 `<think>` + 思考 + `</think>` + 正文 的形态, 与模板对历史轮次的还原逐 token 对应 (多轮 KV 精确一致的前提)。`enable_thinking: false` 时生成提示加 `<think></think>` (官方模板自带这个开关), 直接从正文开始。
+
+- 开 thinking 时回复里 `</think>` 之前的内容在 `reasoning_content`, 之后在 `content` (`<think>` `</think>` 本身不进文本); 多轮时客户端把两个字段原样回传即可精确还原
+- **续写**: 最后一条消息是 assistant 时一定按续写处理, 该轮不闭合, 模型从提交的内容往后继续。有 `content` (含空串) 从正文继续 (`reasoning_content` 没提交按空串, token 上与非思考轮次的 `<think></think>` 相同; 回复只有 `content`); 没有 `content` 只有 `reasoning_content` (含空串) 在思考内继续 (prompt 以 `<think>` + 已有思考结尾, 状态机从思考中开始); 两个 key 都没有报 400。此时 `enable_thinking` / none / minimal 被忽略。被续的字段合并成一个续写段, 在开头单独切开分词 (与生成时的边界一致), 照常查输出 token 缓存; 结束后把 已提交部分+生成部分 拼接成整体存回输出 token 缓存 (tests/test_continue.py)
+
+## 3. 多模态输入 (图片 / 视频 / 音频, mimo_mm.py)
+
+三个模态一个开关 (`--no-multimodal` 整体关闭, 关了塔权重不加载、请求带媒体直接 400), 没有任何可配置项, 全按官方 API 的默认与上限 (与 HF 仓库 config 不一致处以 API 文档为准):
+
+- **请求格式**: content 分段 `image_url` / `video_url` (都是 `{"url": "data:<MIME>;base64,..."}`) / `input_audio` (`{"data": <base64 或 data URL>}`, format 字段忽略按内容探测); **只支持 base64, http 链接 400; 只能出现在 user 消息里** (system / assistant 带媒体 400); 文字和媒体在 content 里任意穿插, 原位内嵌 (与官方模板一致)。没有文件大小限制, 只有分辨率 / 帧数 / token 数这类模型侧上限
+- **图片**: smart_resize 像素钳 [8192, 8388608], token = 像素/1024 (最多 8192); GIF 取第一帧
+- **视频**: 固定 fps=2 抽帧 (请求带 `fps` 字段 400), 最多 2048 帧 (更长均匀降采样), `media_resolution` 固定 default 档 (单帧 ≤300 token), 总视觉预算 131072 token; 布局 = `<|mimo_video_start|>` + 每个时序 grid (2 帧) 一组 [时间戳文本 mm:ss + `<|vision_start|>` pad… `<|vision_end|>`] + `<|mimo_video_end|>`
+- **视频声音**: 有音轨一定带 (不能关, 与官方 API 一致); 布局在每组的视觉段后加 `<|mimo_audio_start|>` pad… `<|mimo_audio_end|>` (按时间戳切分, interleave=0), 无音轨则纯视频布局
+- **音频**: 任意采样率/声道 → 24k 单声道 (多声道取平均) → mel → RVQ 码 (25/s×20 通道) → 每 4 码一个 LLM 位置 ≈ **6.25 token/s**
+- **实现**: 三个塔用官方 modeling (动态加载 `<hf-dir>/modeling_mimo_v2.py`): 视觉 ViT 739M + 音频编码器 450M + 音频 tokenizer (只建 encoder 半边) 308M, bf16 CUDA 共 ~3GB; merger 的 ln_q 按官方 serving 实现 (vLLM) 用 **RMSNorm** (HF modeling 文件里的 LayerNorm 定义与 ckpt 不符, ckpt 只有 weight 没有 bias); 预处理与 vLLM 的 MiMoVLProcessor 一致 (torch bilinear 缩放 + ImageNet 标准化); 解码用仓库 `tools/` 下的静态 ffmpeg (没有就跑 `tools/get_ffmpeg.sh` 下载, 或设 `MIMO_FFMPEG_DIR`); mel 与重采样为自实现 (环境没有 torchaudio), 与 torchaudio (MelSpectrogram power=1 / sinc_interp_hann) 等价, 验证见 tests/test_mm_units.py
+- **embedding 注入**: 媒体块 token 预先拼好 (结构 + 时间戳 + 占位), build_tokens 原位插入并记录占位绝对位置; C++ 侧 `mimo_generate` 多收 (mm_pos, mm_embd f32), prefill 每个 chunk 在 embed 查表后用 `cuMemcpyHtoDAsync` 覆盖对应行 (同流顺序安全, 无新增显存分配; 缓冲由 python 持有到生成结束)
+- **显存**: 塔加载在引擎之后, 启动时装不下直接报错退出; 运行时处理媒体 OOM 只让该请求 400 (torch.cuda.empty_cache 后继续), 不影响引擎 (引擎显存全部启动时固定分配)
+- **媒体转换缓存** (`<cache-dir>/media/`): key = 原始字节 sha256, 一个条目一个文件 = [8B json 长度][json 元数据 (类型/原始大小/分辨率/时长/token 数/创建时间)][token 序列 int32][embedding bf16]; 读取时把 mtime 改成当前时间 (= 最后使用时间), 无上限不清理; 写入先落 `<cache-dir>/tmp/` 再原子改名。多轮对话里历史消息的媒体每轮都命中缓存, 不重跑塔
+
+## 4. 分词与 token 拼接 (必须绝对准确)
+
+- `mimo_tok.py` 只用标准库, 与 HF tokenizers 逐 token 一致 (tests/test_tok.py)
+- build_tokens 按官方 chat_template.jinja 的结构直接拼 token: 控制 token 只按 id 插入, 正文只按文本分词 (**任何文本都不可能产生控制 token**, 防注入; 模板级对拍: tests/test_template.py 与官方 jinja 渲染 + HF 整段编码逐 token 一致)
+- MiMo 模板比 glm/qwen 干净: 消息之间没有分隔换行 (`<|im_end|>` 直接接 `<|im_start|>`), assistant 轮固定 `<|im_start|>assistant\n<think>` + 思考 + `</think>` + 正文 + `<|im_end|>`, **模板本身不做任何 strip** — 所以本服务与官方渲染没有有意偏差 (唯一差别是上面的防注入); 输入输出全部原样, 无 strip / 无补换行 / 不丢字节 (tests/test_asis.py)
+- 历史里非思考轮次 (没有 `reasoning_content` 字段) 渲染成 `<think></think>` + 正文, 与模板一致
+
+## 5. 缓存目录: 输出 token 缓存
+
+- 缓存目录规则与 glm/qwen 相同: 必须是 (不存在且上级存在) / 空目录 / 有 cache.lock 的目录, flock 独占, 被占用时打印占用者 (/proc/locks) 并退出; tmp/ 启动时清空
+- 输出 token 缓存 `output_tokens.sqlite3`: 每行 (文本 utf-8 的 sha256 → 生成时的 token 序列, 每个 3 字节小端), 生成结束 (含客户端断开) 时思考和正文各存一行
+- build_tokens 时每段正文先查这个缓存, 命中就直接用生成时的 token 序列 (之前的结构文本单独分词): 解决 BPE 重新分词与生成序列不同的问题, 多轮的 prompt token 与上一轮实际算过的 KV 逐 token 一致, 也是将来磁盘前缀缓存命中输出点的前提
+- 磁盘前缀缓存 (KV 落盘) 未实现, 实现后 KV 文件也放这个目录
+
+## 6. 测试
+
+tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_sample.py` (采样快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存)。
