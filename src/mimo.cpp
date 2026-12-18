@@ -120,6 +120,8 @@ bool G_pf_pipe = true; // MIMO_PF_PIPE=0 退回串行 (单 chunk 在飞)
 bool G_attn_mma = true; // MIMO_ATTN_MMA=0 退回标量 prefill 注意力
 int G_pf_abl = 0; // MIMO_PF_ABL 相位跳过掩码 (prefill 注意力 kernel 诊断用, 每次 mimo_prefill 重读; 32 = 整个不发射)
 int G_dec_attn = 1; // MIMO_DEC_ATTN: 1=mma (默认, q/P 过 f16 = 业界精度标准, 用户批准) 0=原 f32 标量 (对照)
+int G_dec_fuse = 1; // MIMO_DEC_FUSE: 1=浅 ctx 融合单遍注意力 (rope+attn+mrg 三合一, S/P 全 f32) 0=老三连
+const int DEC_FUSE_MAX = 384; // 融合路径的 key 数上限 (SWA 恒 <=128 永远走; 全注意力层超过后分段并行更快, kernel 侧 FMAX=1024 是硬上限)
 int G_prof_lv = 0; // MIMO_PROF=1 相位分解 (逐相位同步, 本身拖慢)
 int G_attn_shadow = 0; // MIMO_ATTN_SHADOW=1: 注意力分摊影子对拍 (GPU 全量 + NPU 并行, 只比较不回填, 调试用)
 double G_prof[8] = {}; // 相位累计秒: 0 attn+norm 1 route(含qx8/发布) 2 dense/回退专家 3 等npu 4 归约 5 lm_head
@@ -127,7 +129,7 @@ int G_prof_n = 0;
 double G_pfprof[8] = {}; // prefill 相位累计秒 (与 decode 分开): 0 gpu前段 1 路由+meta 3 等npu 4 归约
 int G_pfprof_n = 0; // 已累计的 (chunk, moe层) 数
 CUfunction F_gemv_q4k, F_gemv_q8, F_gemv_glu, F_gemv_q4k_sk, F_repack_q8, F_quant_q8, F_gemv_f32w, F_add_norm, F_copyf, F_flag, F_add;
-CUfunction F_embed, F_dq_q6k, F_rope, F_attn, F_attn_mrg, F_w2glu, F_w2down;
+CUfunction F_embed, F_dq_q6k, F_rope, F_attn, F_attn_mrg, F_attn_one, F_w2glu, F_w2down;
 CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_attn_pf_mma, F_attn_dec_mma, F_f32w_pf, F_silu_mul;
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -524,10 +526,16 @@ void attention(int L) {
         } else Cu::h2d(G_qkv + (uint64_t)n_cuda * 4, G_aqstage, (uint64_t)G_aqn * 4); // 流序在 rope 之前
         if (G_prof_lv) G_prof[5] += now_s() - ta;
     }
+    int alen = swa && G_pos + 1 > WIN ? WIN : G_pos + 1; // 本层 key 数
+    if (G_dec_fuse && alen <= DEC_FUSE_MAX && G_kvy == 0 && G_dbgq_layer < 0) { // 融合单遍 (rope+attn+mrg 三合一); split-KV / dbgq 走老路径
+        Cu::launch(F_attn_one, N_HEAD, 1, 256, kq_l, ks_l, vq_l, vs_l, G_qkv, G_dyn, SCALE, swa ? THETA_SWA : THETA_FULL, VSCALE, swa ? WIN : 0, rsm, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, G_att16, 0);
+        goto oproj;
+    }
     Cu::launch(F_rope, 34, 1, 128, G_qkv, G_dyn, swa ? THETA_SWA : THETA_FULL, VSCALE, kq_l, ks_l, vq_l, vs_l, rsm, (CUdeviceptr)0, (CUdeviceptr)0);
     if (L == G_dbgq_layer) { Cu::sync(); G_dbgq.resize((uint64_t)N_HEAD * HD); Cu::d2h(G_dbgq.data(), G_qkv, (uint64_t)N_HEAD * HD * 4); }
     Cu::launch(G_dec_attn ? F_attn_dec_mma : F_attn, KV_H, 128, 128, kq_l, ks_l, vq_l, vs_l, G_qkv, G_dyn, SCALE, swa ? WIN : 0, rsm, G_po, G_pml); // 段数与 kernels.cu NSEG 一致
     Cu::launch(F_attn_mrg, N_HEAD, 1, 128, G_po, G_pml, G_dyn, swa ? WIN : 0, swa ? G_sink + (uint64_t)L * N_HEAD * 4 : (CUdeviceptr)0, G_att16, (CUdeviceptr)0);
+oproj:;
     if (!onpu) {
         Cu::launch(F_gemv_q4k_sk, D, 1, 128, G_ow + O_B * L, RB_O, O_K, D, G_att16, G_aout);
         return;
@@ -786,7 +794,9 @@ void mimo_init(const char* dir, int gpu) {
     F_attn_pf_mma = Cu::func("k_attn_pf_mma");
     Cu::set_smem(F_attn_pf_mma, 72704); // 动态 smem (kernels.cu PFA_SMEM)
     F_attn_dec_mma = Cu::func("k_attn_dec_mma");
+    F_attn_one = Cu::func("k_attn_dec_one");
     G_dec_attn = getenv("MIMO_DEC_ATTN") ? atoi(getenv("MIMO_DEC_ATTN")) : 1;
+    if (getenv("MIMO_DEC_FUSE")) G_dec_fuse = atoi(getenv("MIMO_DEC_FUSE"));
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
     F_silu_mul = Cu::func("k_silu_mul");
     if (getenv("MIMO_CTX")) G_ctx = atoi(getenv("MIMO_CTX"));

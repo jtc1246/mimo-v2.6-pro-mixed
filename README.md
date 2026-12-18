@@ -19,7 +19,7 @@ source $CANN_HOME/set_env.sh
 MIMO_CTX=131072 python -u -c "import mimo; mimo.init(); ..."   # ctypes 包装见 mimo.py
 ```
 
-环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/mimo_int2_final), `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解)。
+环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/mimo_int2_final), `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解), `MIMO_DEC_FUSE=0` (关闭浅 ctx 融合单遍注意力, 回退 rope+attn+mrg 三连)。
 
 ## 设备分工与显存/容量账
 

@@ -666,6 +666,160 @@ __global__ void __launch_bounds__(128) k_attn_mrg(const float* po, const float2*
     attn_out[h * VHD + tid] = __float2half(acc / L);
 }
 
+// 融合单遍 decode 注意力 (浅 ctx 全注意力层 + SWA 层): rope(q/k/v) + 当前行 Q8_0 入缓存 + 单遍 softmax + 归一化输出,
+// 一个 kernel 替代 rope+attn_dec+mrg 三连 (小 kernel 延迟 ~12us/层 是浅 ctx 大头); host 保证 len <= DEC_FUSE_MAX 才走此路
+// grid 128 (q 头), block 128; (h&15)==0 的块负责本 kv 头当前行写缓存, 当前行自用值 = 量化再反量化, 与写缓存+读缓存路径逐位一致
+// 精度: S/P 全 f32 标量 (同 k_attn_dec 老标量路径, 比默认 mma 的 q/P f16 更准), K/V 反量化 fp16 d*q; rope 与 k_rope_qkv 同 math
+__global__ void __launch_bounds__(256) k_attn_dec_one(uint8_t* kq, __half* ks, uint8_t* vq, __half* vs, float* qkv, const int* dyn, float scale, float theta, float vscale, int win, int rsm, const float* sink, __half* attn_out, int abl) { // abl 相位跳过掩码 (调优用, 生产恒 0): 1 S的GM读 2 PV tile 4 rope/量化 8 softmax
+    constexpr int FMAX = 1024; // 与 mimo.cpp DEC_FUSE_MAX 一致
+    constexpr int NT = 256; // 线程数 (grid 只有 128 块, 每 SM 一块, 需要够宽才能藏延迟)
+    __shared__ float sq[HD], skr[HD], svr[VHD], sS[FMAX], red[NT / 32];
+    __shared__ __half svt[128][VHD]; // PV 的 V tile (fp16 d*q 乘积, 128 key 一批协作载入)
+    __shared__ uint8_t kq8[HD], vq8[VHD];
+    __shared__ __half kd[HD / 32], vd[VHD / 32];
+    int tid = threadIdx.x, h = blockIdx.x, kvh = h >> 4, lane = tid & 31;
+    int pos = dyn[1], n = pos + 1;
+    int t0 = (win && n > win) ? n - win : 0, len = n - t0;
+    if (len > FMAX) return;
+    int slot = pos & rsm;
+    float inv = powf(theta, -(float)lane / 32.0f);
+    float rc = cosf(pos * inv), rs = sinf(pos * inv);
+    float* qr = qkv + (uint64_t)h * HD;
+    const float* ksrc = qkv + (uint64_t)N_HEAD * HD + kvh * HD;
+    const float* vsrc = qkv + (uint64_t)N_HEAD * HD + KV_H * HD + kvh * VHD;
+    if (!(abl & 4)) {
+        if (tid < 32) { // q rope (本头, 不回写 qkv)
+            float x0 = qr[lane], x1 = qr[lane + 32];
+            sq[lane] = x0 * rc - x1 * rs;
+            sq[lane + 32] = x1 * rc + x0 * rs;
+        } else if (tid < 64) { // k rope (本 kv 头)
+            float x0 = ksrc[lane], x1 = ksrc[lane + 32];
+            skr[lane] = x0 * rc - x1 * rs;
+            skr[lane + 32] = x1 * rc + x0 * rs;
+        }
+        if (tid < 128) {
+            sq[64 + tid] = qr[64 + tid];
+            skr[64 + tid] = ksrc[64 + tid];
+            svr[tid] = vsrc[tid] * vscale;
+        }
+    }
+    __syncthreads();
+    if (!(abl & 4)) { // 当前行 Q8_0 量化 (与 rope_qkv_body 同 math), 反量化回填自用; 每 warp 一个块, 每 lane 一个元素
+        for (int b2 = tid >> 5; b2 < HD / 32 + VHD / 32; b2 += NT / 32) {
+            bool isv = b2 >= HD / 32;
+            float* src = isv ? svr : skr;
+            uint8_t* q8 = isv ? vq8 : kq8;
+            int b = isv ? b2 - HD / 32 : b2;
+            float v = src[b * 32 + lane], amax = fabsf(v);
+#pragma unroll
+            for (int o2 = 16; o2 > 0; o2 >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o2));
+            float d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
+            __half dh = __float2half(d);
+            if (lane == 0) (isv ? vd : kd)[b] = dh;
+            int8_t qv = (int8_t)roundf(v * id);
+            q8[b * 32 + lane] = (uint8_t)qv;
+            src[b * 32 + lane] = __half2float(__hmul(__int2half_rn(qv), dh));
+        }
+    }
+    __syncthreads();
+    if (!(abl & 4) && (h & 15) == 0) { // 本 kv 头当前行写缓存 (每 kvh 恰一个块, 无读者竞争: 各块自用值走 smem)
+        uint8_t* krow = kq + ((uint64_t)slot * KV_H + kvh) * HD;
+        uint8_t* vrow = vq + ((uint64_t)slot * KV_H + kvh) * VHD;
+        for (int i = tid; i < HD; i += NT) krow[i] = kq8[i];
+        for (int i = tid; i < VHD; i += NT) vrow[i] = vq8[i];
+        if (tid < HD / 32) ks[(uint64_t)slot * (KV_H * HD / 32) + kvh * (HD / 32) + tid] = kd[tid];
+        else if (tid < HD / 32 + VHD / 32) vs[(uint64_t)slot * (KV_H * VHD / 32) + kvh * (VHD / 32) + tid - HD / 32] = vd[tid - HD / 32];
+    }
+    int par = tid & 1; // S: 两线程一个 key (半行点积 + 对偶合并), f32, K 反量化 fp16 d*q (同 k_attn_dec); 下一轮 GM 读与本轮计算重叠
+    uint4 ku[HD / 32];
+    __half ksc[3];
+    {
+        int jf = tid >> 1;
+        if (jf < len - 1 && !(abl & 1)) { // 首轮预取
+            int sl = (t0 + jf) & rsm;
+            const uint4* krow = (const uint4*)(kq + ((uint64_t)sl * KV_H + kvh) * HD);
+            const __half* srow = ks + (uint64_t)sl * (KV_H * HD / 32) + kvh * (HD / 32);
+#pragma unroll
+            for (int c2 = 0; c2 < HD / 32; c2++) ku[c2] = krow[par * (HD / 32) + c2];
+#pragma unroll
+            for (int s2 = 0; s2 < 3; s2++) ksc[s2] = srow[par * 3 + s2];
+        }
+    }
+    for (int j0 = 0; j0 < len; j0 += NT / 2) { // 循环边界整块统一 (shuffle 需要全 warp 同步执行)
+        int j = j0 + (tid >> 1), jn = j + NT / 2;
+        uint4 nku[HD / 32];
+        __half nksc[3];
+        if (jn < len - 1 && !(abl & 1)) { // 预取下一轮
+            int sl = (t0 + jn) & rsm;
+            const uint4* krow = (const uint4*)(kq + ((uint64_t)sl * KV_H + kvh) * HD);
+            const __half* srow = ks + (uint64_t)sl * (KV_H * HD / 32) + kvh * (HD / 32);
+#pragma unroll
+            for (int c2 = 0; c2 < HD / 32; c2++) nku[c2] = krow[par * (HD / 32) + c2];
+#pragma unroll
+            for (int s2 = 0; s2 < 3; s2++) nksc[s2] = srow[par * 3 + s2];
+        }
+        float acc = 0;
+        if (j >= len) {
+        } else if (j == len - 1) {
+            for (int e = par * (HD / 2); e < (par + 1) * (HD / 2); e++) acc += skr[e] * sq[e];
+        } else if (!(abl & 1)) {
+#pragma unroll
+            for (int c2 = 0; c2 < HD / 32; c2++) {
+                float kv16[16];
+                q8row16(ku[c2], ksc[c2 >> 1], kv16);
+#pragma unroll
+                for (int e = 0; e < 16; e++) acc += kv16[e] * sq[(par * (HD / 32) + c2) * 16 + e];
+            }
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        if (par == 0 && j < len) sS[j] = acc * scale;
+#pragma unroll
+        for (int c2 = 0; c2 < HD / 32; c2++) ku[c2] = nku[c2];
+        ksc[0] = nksc[0], ksc[1] = nksc[1], ksc[2] = nksc[2];
+    }
+    __syncthreads();
+    float L = 1.0f;
+    if (!(abl & 8)) { // softmax (单遍, e 域): sink 只进分母
+        float mx = sink ? sink[h] : -1e30f;
+        for (int j = tid; j < len; j += NT) mx = fmaxf(mx, sS[j]);
+#pragma unroll
+        for (int o2 = 16; o2 > 0; o2 >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o2));
+        if (lane == 0) red[tid >> 5] = mx;
+        __syncthreads();
+        float M = red[0];
+#pragma unroll
+        for (int i = 1; i < NT / 32; i++) M = fmaxf(M, red[i]);
+        __syncthreads();
+        float sum = 0;
+        for (int j = tid; j < len; j += NT) {
+            float p = expf(sS[j] - M);
+            sS[j] = p;
+            sum += p;
+        }
+        sum = block_sum<NT>(sum, red);
+        L = sum + (sink ? expf(sink[h] - M) : 0.0f);
+    }
+    float acc = 0; // PV: 128-key 大 tile 协作载入反量化到 smem (fp16 乘积, 值与逐元素路径一致), 再按 v 维累加
+    int full = abl & 2 ? 0 : len - 1; // 缓存里的 key 数 (当前行走 svr)
+    for (int tb = 0; tb < full; tb += 128) {
+        int tl = full - tb < 128 ? full - tb : 128;
+        __syncthreads(); // 等上一 tile 消费完
+        for (int t2 = tid; t2 < 128 * (VHD / 16); t2 += NT) { // 任务 = (行 kr, 16B 段 g)
+            int kr = t2 >> 3, g = t2 & 7;
+            if (kr < tl) {
+                int sl = (t0 + tb + kr) & rsm;
+                __half2 w2[8];
+                q8row16h(((const uint4*)(vq + ((uint64_t)sl * KV_H + kvh) * VHD))[g], vs[(uint64_t)sl * (KV_H * VHD / 32) + kvh * (VHD / 32) + (g >> 1)], w2);
+                *(uint4*)&svt[kr][g * 16] = *(uint4*)w2;
+                *(uint4*)&svt[kr][g * 16 + 8] = *(uint4*)(w2 + 4);
+            }
+        }
+        __syncthreads();
+        if (tid < VHD) for (int k = 0; k < tl; k++) acc += sS[tb + k] * __half2float(svt[k][tid]);
+    }
+    if (tid < VHD) attn_out[(uint64_t)h * VHD + tid] = __float2half((acc + sS[len - 1] * svr[tid]) / L);
+}
+
 // ---- W2 affine 专家 (盘上流式回退路径) ----
 
 // gate/up GLU 融合: 专家槽内偏移由 host 算好传 9 个指针的前 6 个; h f16 [n]
