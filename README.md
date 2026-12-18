@@ -33,7 +33,7 @@ python -u server.py --port 8002 --cache-dir ../mimo_cache      # OpenAI 兼容�
 ## 目录
 
 - `src/` — `mimo.cpp` (host 主体 + 采样 + 生成队列) + `kernels.cu` (CUDA: q4_K/Q8_0 gemv, GQA+SWA+sink flash-decoding 注意力, rope, W2 affine 回退 gemv) + `kernels_mimo_npu.cpp` (Ascend C: W2A8 affine gu/down + doorbell) + `npu.h` (8 芯调度 + 加载期 repack) + `repack_w2.h` + `bar.h` + `cu.h`; `compile.sh` 一键编译 `libmimo.so` (需 CANN_HOME + conda env local_llm 的 nvcc)
-- `mimo.py` — ctypes 包装 (init/step/step_dbg/kvrow/route + generate 生成队列); `mimo_tok.py` — 自实现 tokenizer; `server.py` — OpenAI 兼容服务 ([docs/server.md](docs/server.md)); `mimo_mm.py` — 多模态编码 (官方三塔 + 预处理 + 媒体缓存); `tools/` — 静态 ffmpeg (get_ffmpeg.sh 下载, 不进 git)
+- `mimo.py` — ctypes 包装 (init/step/step_dbg/kvrow/route + generate 生成队列); `mimo_tok.py` — 自实现 tokenizer; `server.py` — OpenAI 兼容服务 ([docs/server.md](docs/server.md)); `mimo_mm.py` — 多模态编码 (官方三塔 + 预处理 + 媒体缓存); `tools/` — 静态 ffmpeg (`get_ffmpeg.sh` 从本仓库 [release](https://github.com/jtc1246/mimo-v2.6-pro-mixed/releases/tag/ffmpeg) 下载, 二进制不进 git); python 依赖见 `requirements.txt` (与 glm/qwen 同一 conda 环境)
 - `tests/` — `ref_dump.py` (官方 modeling + checkpoint 的逐层参考 dump, conda env quant, 支持 --force-route 同路由对照) + `test_layer.py` (引擎逐层对照) + `test_gen.py` (贪心生成 vs generate_final 历史输出) + `npu_w2moe/` (NPU 单芯专家链单测 + 压测) + server 测试 (`test_tok.py` / `test_template.py` / `test_continue.py` / `test_tokdb.py` / `test_asis.py` / `test_sample.py` / `test_server.py`, 见 docs/server.md 第 5 节)
 
 ## W2A8 affine NPU 格式要点

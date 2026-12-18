@@ -10,7 +10,8 @@ tests/probe_tc
 src/ptxas_v.txt
 tests/probe_tc_clk.txt
 tests/probe_tc_out.txt
-tools/ffmpeg*
+tools/*
+!tools/get_ffmpeg.sh
 tests/mm_media/
 tests/mm_cache_tmp/
 tests/cache_tmp/
