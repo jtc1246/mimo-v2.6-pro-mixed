@@ -1225,6 +1225,16 @@ __global__ void k_silu_mul(const float* g, const float* u, __half* h, int n) { /
     }
 }
 
+// L2 预取: 只读扫一遍把行拉进 L2 (NPU 等待窗里 DRAM 空闲, 预取下一层权重后 gemv 按 L2 速度跑, 实测 2.4TB/s vs DRAM 1.34)
+__global__ void __launch_bounds__(256) k_l2_prefetch(const uint4* p, uint64_t n16, uint4* sink) {
+    uint4 acc = {0, 0, 0, 0};
+    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (uint64_t)gridDim.x * blockDim.x) {
+        uint4 w = __ldcg(p + i); // 绕 L1 直达 L2
+        acc.x ^= w.x, acc.y ^= w.y, acc.z ^= w.z, acc.w ^= w.w;
+    }
+    if (acc.x == 0xdeadbeef && acc.y == 0x12345678) *sink = acc; // 防死代码消除, 不会真写
+}
+
 __global__ void k_half2float(const __half* src, float* dst, int n) { // xh2 -> f32 镜像等杂用
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = __half2float(src[i]);
 }

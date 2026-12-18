@@ -121,6 +121,8 @@ bool G_attn_mma = true; // MIMO_ATTN_MMA=0 退回标量 prefill 注意力
 int G_pf_abl = 0; // MIMO_PF_ABL 相位跳过掩码 (prefill 注意力 kernel 诊断用, 每次 mimo_prefill 重读; 32 = 整个不发射)
 int G_dec_attn = 1; // MIMO_DEC_ATTN: 1=mma (默认, q/P 过 f16 = 业界精度标准, 用户批准) 0=原 f32 标量 (对照)
 int G_dec_fuse = 1; // MIMO_DEC_FUSE: 1=浅 ctx 融合单遍注意力 (rope+attn+mrg 三合一, S/P 全 f32) 0=老三连
+int G_l2pf = 1; // MIMO_L2PF: 1=NPU 等待窗把下一层 qkv/gate 权重预取进 L2 (117MB, qkv 93.8 放得下; gemv 从 L2 跑 2.4TB/s vs DRAM 1.34) 0=关
+CUevent G_pf_ev = nullptr; // 预取门: stream2 等主流 gate gemv 完成再动 (CPU 发射超前, 否则预取与本层 gemv 抢带宽且被挤出 L2)
 const int DEC_FUSE_MAX = 384; // 融合路径的 key 数上限 (SWA 恒 <=128 永远走; 全注意力层超过后分段并行更快, kernel 侧 FMAX=1024 是硬上限)
 int G_prof_lv = 0; // MIMO_PROF=1 相位分解 (逐相位同步, 本身拖慢)
 int G_attn_shadow = 0; // MIMO_ATTN_SHADOW=1: 注意力分摊影子对拍 (GPU 全量 + NPU 并行, 只比较不回填, 调试用)
@@ -129,7 +131,7 @@ int G_prof_n = 0;
 double G_pfprof[8] = {}; // prefill 相位累计秒 (与 decode 分开): 0 gpu前段 1 路由+meta 3 等npu 4 归约
 int G_pfprof_n = 0; // 已累计的 (chunk, moe层) 数
 CUfunction F_gemv_q4k, F_gemv_q8, F_gemv_glu, F_gemv_q4k_sk, F_repack_q8, F_quant_q8, F_gemv_f32w, F_add_norm, F_copyf, F_flag, F_add;
-CUfunction F_embed, F_dq_q6k, F_rope, F_attn, F_attn_mrg, F_attn_one, F_w2glu, F_w2down;
+CUfunction F_embed, F_dq_q6k, F_rope, F_attn, F_attn_mrg, F_attn_one, F_l2pf, F_w2glu, F_w2down;
 CUfunction F_gemm_q4k, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_attn_pf, F_attn_pf_mma, F_attn_dec_mma, F_f32w_pf, F_silu_mul;
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -566,6 +568,12 @@ void ffn(int L) { // 结果写 G_fout (不含残差); NPU 模式专家结果在 
     int m = L - 1;
     Cu::launch(F_gemv_f32w, N_EXP / 4, 1, 128, G_gate + (uint64_t)m * N_EXP * D * 4, D, N_EXP, G_xh, G_scores_d);
     Cu::launch(F_flag, 1, 1, 1, G_scores_d + (uint64_t)N_EXP * 4, G_fbase + m);
+    if (G_l2pf && Npu::G_npu_on && L + 1 < N_LAYER) { // NPU 等待窗里 DRAM 空闲: 把下一层 qkv(93.8MB)+gate(9.4MB) 预取进 L2 (旁路流, 只读, 数值零影响)
+        Cu::ck(cuEventRecord(G_pf_ev, Cu::G_stream), "pf_ev_rec");
+        Cu::ck(cuStreamWaitEvent(Cu::G_stream2, G_pf_ev, 0), "pf_ev_wait"); // 等本层 gate gemv 完成 = 空闲窗开始
+        Cu::launch2(F_l2pf, 1664, 1, 256, G_qkvw + QKV_B * (L + 1), QKV_B / 16, G_po);
+        Cu::launch2(F_l2pf, 1664, 1, 256, G_gate + (uint64_t)L * N_EXP * D * 4, (uint64_t)N_EXP * D * 4 / 16, G_po);
+    }
     double t1 = G_prof_lv ? now_s() : 0;
     int rr = route_layer(m); // 自旋分数 -> top8 -> NPU 发布 (回退模式只算路由)
     double t2 = G_prof_lv ? now_s() : 0;
@@ -795,8 +803,11 @@ void mimo_init(const char* dir, int gpu) {
     Cu::set_smem(F_attn_pf_mma, 72704); // 动态 smem (kernels.cu PFA_SMEM)
     F_attn_dec_mma = Cu::func("k_attn_dec_mma");
     F_attn_one = Cu::func("k_attn_dec_one");
+    F_l2pf = Cu::func("k_l2_prefetch");
     G_dec_attn = getenv("MIMO_DEC_ATTN") ? atoi(getenv("MIMO_DEC_ATTN")) : 1;
     if (getenv("MIMO_DEC_FUSE")) G_dec_fuse = atoi(getenv("MIMO_DEC_FUSE"));
+    if (getenv("MIMO_L2PF")) G_l2pf = atoi(getenv("MIMO_L2PF"));
+    Cu::ck(cuEventCreate(&G_pf_ev, CU_EVENT_DISABLE_TIMING), "pf_ev_create");
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
     F_silu_mul = Cu::func("k_silu_mul");
     if (getenv("MIMO_CTX")) G_ctx = atoi(getenv("MIMO_CTX"));
@@ -1093,10 +1104,16 @@ void mimo_step(int token, float* out_logits) {
     if (G_prof_lv && ++G_prof_n % 16 == 0)
         fprintf(stderr, "ℹ️ prof(每token ms): attn+norm %.1f route %.1f 等npu %.1f 归约 %.1f qkv回合 %.1f o回合 %.1f\n", G_prof[0] / G_prof_n * 1e3, G_prof[1] / G_prof_n * 1e3, G_prof[3] / G_prof_n * 1e3, G_prof[4] / G_prof_n * 1e3, G_prof[5] / G_prof_n * 1e3, G_prof[6] / G_prof_n * 1e3);
     G_pos++;
-    if (!out_logits) { Cu::sync(); return; }
+    bool pf0 = G_l2pf && Npu::G_npu_on; // token 尾预取下一 token 的层0 qkv (lm_head/采样期间 DRAM 空闲)
+    if (!out_logits) {
+        Cu::sync();
+        if (pf0) Cu::launch2(F_l2pf, 1664, 1, 256, G_qkvw, QKV_B / 16, G_po);
+        return;
+    }
     Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, pending_red, G_mnorm, G_xh, (CUdeviceptr)0, D, EPS_LN);
     Cu::launch(F_gemv_q8, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
     Cu::d2h(out_logits, G_logits, (uint64_t)VOCAB * 4);
+    if (pf0) Cu::launch2(F_l2pf, 1664, 1, 256, G_qkvw, QKV_B / 16, G_po);
 }
 
 // dbg: 每层残差回读 (resid [71][6144]: 0 = embed, 1+L = 层 L 之后), 其余与 mimo_step 等价 (KV/路由/位置都推进)

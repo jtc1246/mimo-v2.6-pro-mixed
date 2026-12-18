@@ -12,6 +12,7 @@ CUdevice G_dev = 0;
 CUcontext G_ctx = nullptr; // primary context
 CUlibrary G_lib = nullptr;
 CUstream G_stream = nullptr;
+CUstream G_stream2 = nullptr; // 旁路流 (L2 预取等只读工作, 不阻塞主流)
 
 void ck(CUresult r, const char* what) {
     if (r == CUDA_SUCCESS) return;
@@ -30,6 +31,7 @@ void init(int device, const void* image) {
     ck(cuCtxSetCurrent(G_ctx), "cuCtxSetCurrent");
     ck(cuLibraryLoadData(&G_lib, image, nullptr, nullptr, 0, nullptr, nullptr, 0), "cuLibraryLoadData");
     ck(cuStreamCreate(&G_stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
+    ck(cuStreamCreate(&G_stream2, CU_STREAM_NON_BLOCKING), "cuStreamCreate2");
     fprintf(stderr, "ℹ️ GPU %d: %s\n", device, name);
 }
 
@@ -70,6 +72,11 @@ void sync() { ck(cuStreamSynchronize(G_stream), "cuStreamSynchronize"); }
 template <class... A> void launch(CUfunction f, unsigned gx, unsigned gy, unsigned block, A... args) { // 参数大小必须与 kernel 声明一致 (指针用 CUdeviceptr)
     void* params[] = {(void*)&args..., nullptr};
     ck(cuLaunchKernel(f, gx, gy, 1, block, 1, 1, 0, G_stream, params, nullptr), "cuLaunchKernel");
+}
+
+template <class... A> void launch2(CUfunction f, unsigned gx, unsigned gy, unsigned block, A... args) { // 旁路流版
+    void* params[] = {(void*)&args..., nullptr};
+    ck(cuLaunchKernel(f, gx, gy, 1, block, 1, 1, 0, G_stream2, params, nullptr), "cuLaunchKernel2");
 }
 
 template <class... A> void launch3(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned block, A... args) { // 三维 grid 版
