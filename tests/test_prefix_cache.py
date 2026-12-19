@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-# 磁盘前缀缓存端到端 (需要引擎, source CANN env): KV 字节盘上往返精确 -> 命中后贪心输出与不缓存逐 token 一致
+# 磁盘前缀缓存端到端 (需要引擎, source CANN env): KV 字节盘上往返精确; 首次写入与不缓存逐 token 一致 (写盘不改计算)
+# 命中后重算段的 chunk 偏移与首次不同 (prefill 不在缓存点截断), 有 ULP 级噪声、贪心可偶发分叉 (用户接受, 与 glm 的批量 vs 逐 token 噪声同类),
+# 所以命中路径的判定是**两次命中之间逐 token 一致** (同路径确定性), 不与首次比
 # 窗口块稀疏规则 (qwen state 规则同款, 阈值 1024/256): 命中 = 链有效前缀内最后一个有窗口块的点, 之后的 KV 段重算
-# 覆盖: cache_plan 媒体序列化 (纯逻辑) / 全未命中写入 / 全命中 / 多轮链 (输出点无窗口时回退) / 部分命中 /
-#       短消息链 (全部无窗口, 回退到首点重算) / 输入点完整窗口跨段 / 输出点跨块写窗口+窗口跨进 prompt / 大段切子段 / 长输出追加 / 统计数字
+# 覆盖: cache_plan 媒体序列化 (纯逻辑) / 全未命中写入 / 命中 / 多轮链 (输出点无窗口时回退) / 部分命中 / 短消息链 (回退到首点重算) /
+#       输入点完整窗口跨段 / 输出点跨块写窗口+窗口跨进 prompt / 环形 wrap 边界 (16384 贴边 + 跨 wrap, 恰满 8192 子段) / 大段切子段 / 长输出追加 / 统计数字
 import os, sys, shutil
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mimo
@@ -89,10 +91,11 @@ out_nc, ev_nc, _, _ = gen(ids1, use_cache=False) # 基准 (不用缓存)
 out1, ev1, st1, plan1 = gen(ids1) # 第一次: 全未命中, 写入
 chk("首次与不缓存输出一致", out1 == out_nc, f"{len(out1)} tokens")
 chk("首次统计", st1[0] == 0 and st1[1] == plan1[0][-1] and st1[2] == len(ids1) + len(ev1) - plan1[0][-1], f"stats={st1} 点数={n_points()}")
-out2, ev2, st2, _ = gen(ids1) # 第二次: 命中最后一个有窗口的点 (短 prompt = 第一个点), 之后重算; 输出点已存在不重写
+out2, ev2, st2, _ = gen(ids1) # 第二次: 命中最后一个有窗口的点 (短 prompt = 第一个点), 之后重算
+out2b, _, st2b, _ = gen(ids1) # 第三次: 与第二次同路径, 必须逐 token 一致
 hit1 = expect_hit(plan1[0])
-chk("全命中输出一致", out2 == out1)
-chk("全命中统计 (命中=最后窗口点, 零写入)", st2 == (hit1, 0, 0), f"stats={st2}, 期望命中 {hit1}")
+chk("命中输出确定 (两次命中一致)", out2b == out2)
+chk("命中统计 (命中=最后窗口点)", st2[0] == st2b[0] == hit1 and st2[1] == st2b[1] == 0, f"stats={st2} -> {st2b}, 期望命中 {hit1}")
 
 # 多轮: 上一轮输出原样拼回; 短输出的输出点无窗口 (同块且距离 <256), 命中回退到上一个有窗口的点并重算
 ids2 = next_user(ids1, ev1, "后两句是什么?")
@@ -115,8 +118,9 @@ msgs.append({"role": "user", "content": "刚才第一个问题是什么?"})
 ids6 = server.build_tokens(msgs, True)
 out9, ev9, st9, plan9 = gen(ids6)
 out10, ev10, st10, _ = gen(ids6)
+out10b, _, st10b, _ = gen(ids6)
 hit6 = expect_hit(plan9[0])
-chk("短消息链回退命中后输出一致", out10 == out9 and st10 == (hit6, 0, 0), f"点数 {len(plan9[0])}, 期望命中 {hit6}, stats={st10}")
+chk("短消息链回退命中后输出确定", out10b == out10 and st10[0] == st10b[0] == hit6 and st10[1] == 0, f"点数 {len(plan9[0])}, 期望命中 {hit6}, stats={st10}")
 
 # 输入点完整窗口跨段: 第二条短消息刚跨过 1024 块边界 (写窗口, 段 <128, 窗口大部分行来自前一段), 全命中到它
 filler = mimo_tok.encode("填充内容, 测试用的句子, 不断重复。") * 200
@@ -128,7 +132,21 @@ pos7 = [j for j in range(len(ids7)) if ids7[j] == IM_END]
 assert pos7[0] <= 1024 < pos7[1] - 1 and pos7[1] - pos7[0] < 128, pos7 # 构造前提: 点 2 在新块且段短
 out11, ev11, st11, plan11 = gen(ids7, max_new=24)
 out12, ev12, st12, _ = gen(ids7, max_new=24)
-chk("跨段窗口点全命中输出一致", out12 == out11 and st12[0] == pos7[1] == expect_hit(pos7), f"pos={pos7}, stats {st11} -> {st12}")
+out12b, _, st12b, _ = gen(ids7, max_new=24)
+chk("跨段窗口点命中输出确定", out12b == out12 and st12[0] == st12b[0] == pos7[1] == expect_hit(pos7), f"pos={pos7}, stats {st11} -> {st12}")
+
+# 环形 wrap 边界: 点1 恰好 pos=16384 (窗口 [16256,16384) 贴环底不 wrap; 段长恰为两个满 8192 子段, 无补齐余);
+# 点2 在 16384 后 128 内 (段 <128: 完整窗口既跨段又跨环形边界, gather/scatter 走 wrap 拆两段路径)
+big_filler = filler * 12
+m1w = [IM_START] + u + big_filler[: 16383 - len(u)] + [IM_END]
+m2w = [IM_START] + u + big_filler[:10] + [IM_END]
+ids10 = m1w + m2w + [IM_START] + mimo_tok.encode("assistant\n")
+pos10 = [j for j in range(len(ids10)) if ids10[j] == IM_END]
+assert pos10[0] == 16384 and 16384 < pos10[1] < 16384 + 128 and pos10[1] - pos10[0] < 128, pos10 # 构造前提
+out15, ev15, st15, plan15 = gen(ids10, max_new=16)
+out16, ev16, st16, _ = gen(ids10, max_new=16)
+out17, ev17, st17, _ = gen(ids10, max_new=16)
+chk("环形边界 (贴边窗口 + 跨 wrap 跨段窗口) 命中输出确定", out17 == out16 and st16[0] == st17[0] == pos10[1] == expect_hit(pos10), f"pos={pos10}, stats {st15} -> {st16}")
 
 # 输出点跨 1024 块时写窗口 (长度上限结束也写), 窗口跨进 prompt 段; 下一轮命中到输出点
 m3 = [IM_START] + u + filler[: 992 - len(u)] + [IM_END]
@@ -145,8 +163,9 @@ big = "测试句子, 用来充长度。" * 1600
 ids3 = server.build_tokens([{"role": "system", "content": big}, {"role": "user", "content": "上面重复了多少遍? 不用数, 随便说个数字。"}], True)
 out5, ev5, st5, plan5 = gen(ids3, max_new=24)
 out6, ev6, st6, _ = gen(ids3, max_new=24)
+out6b, _, st6b, _ = gen(ids3, max_new=24)
 hit3 = expect_hit(plan5[0])
-chk("大段写入后命中", st6[0] == hit3 and out6 == out5, f"prompt {len(ids3)}, pos={plan5[0]}, 期望命中 {hit3}, stats {st5} -> {st6}")
+chk("大段写入后命中输出确定", st6[0] == st6b[0] == hit3 and out6b == out6, f"prompt {len(ids3)}, pos={plan5[0]}, 期望命中 {hit3}, stats {st5} -> {st6}")
 
 # 长输出 (超过 FLUSH_OUT=1024, 输出点多子段追加): 输出点距上个窗口 >=256 必写窗口, 再命中
 ids4 = server.build_tokens([{"role": "user", "content": "从 1 数到 300, 用逗号隔开, 不要换行, 不要省略。"}], True)

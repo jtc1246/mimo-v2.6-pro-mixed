@@ -9,8 +9,8 @@
 // 窗口块按 qwen 的 state 稀疏规则保存 (阈值 1024/256, qwen 是 2048/512, 其余相同): 所在 1024 块 (按 pos-1) 内的第一个缓存点写;
 // prompt 最后一个缓存点和输出缓存点另外在距上一个有窗口的点 >= 256 时也写; 已有效存在的点不重写也不补
 // 命中 = 链有效前缀内从后往前第一个自身有窗口块的点 (KV 每点都有, 窗口块只加载命中终点那一个); 加载中途失败放弃整个命中从头算
-// 拷出时窗口行必须还在槽里: prefill 的 chunk 在要写窗口的点处截断 (mimo_prefill 用 next_point), 使 cache_crossed 时 watermark 距该点 <= 4096, 覆盖线 (watermark-8192) 在窗口之外
-// (全注意力层子段不会被覆盖, 不写窗口的点无需截断); 输出点在 finish 时拷窗口, 末尾 128 行永远是最新写入, 天然安全
+// 拷出时窗口行必须还在槽里: 环形 16384 槽的余量 (16384-128 = 16256) >= 点在 chunk 对结束后拷出的最大滞后 8191, 所以 prefill 照常跑满 chunk,
+// 不需要在缓存点处截断 (全注意力层子段更不会被覆盖); 输出点在 finish 时拷窗口, 末尾 128 行永远是最新写入, 天然安全
 // 线程: 一个写盘线程, 只做文件 IO (Job 自包含: 路径/元数据文本/数据都在生成线程拷好); 加载读盘是 RD_TH 个常驻 worker, SWA 块一个任务 + 子段按 RD_CHUNK 切块一次性入队 (RD_WIN 限内存), 生成线程按块序消费 h2d, 读/传流水; 所有 GPU 拷贝在生成线程
 // 时序: 第一个 token 之前等输入点全部写完 (pf_done), 结束 (含取消) 前等全部写完 (finish); 写盘慢只会压后台队列 (有字节上限), 不阻塞计算
 // 回退兼容 (自定义采样的 enable_backward, 本引擎还没有): 输出点 key 在 finish 时用最终 token 序列算 (不依赖生成过程), out_flush 以"已确认位置"为参数 — 将来回退模式只需传 min(G_pos, base+committed)
@@ -98,7 +98,7 @@ inline void hex(const uint8_t* k, char* out) { // 32 字节 -> 64 个小写 hex 
 
 namespace Cache {
 
-const int C_NL = 70, C_NF = 10, C_WIN = 128, C_SRS = 8192; // 文件格式固化的维度 (init 时与引擎核对): 层数 / 全注意力层数 / SWA 窗口 / SWA 环形槽数
+const int C_NL = 70, C_NF = 10, C_WIN = 128, C_SRS = 16384; // init 时与引擎核对的维度: 层数 / 全注意力层数 / SWA 窗口 / SWA 环形槽数 (槽数不进文件格式, 只影响拷出安全账)
 const int C_KQ = 1536, C_KS = 96, C_VQ = 1024, C_VS = 64; // 四平面每行字节 (Q8_0: K 8头x192 量化值/块 scale, V 8头x128)
 const size_t AL = 4096; // direct IO 对齐 (每块补齐)
 const int SUB_TOK = 8192; // 输入大段按这个 token 数切子段 (限制单次 d2h 缓冲 ~223MB)
@@ -633,13 +633,7 @@ int cache_begin(const int* toks, int n, int n_cp, const int* pos, const uint8_t*
     return CP_hit;
 }
 
-int next_point(int cur) { // 下一个在 cur 之后、要写窗口块的输入点位置 (prefill 的 chunk 在这里截断, 保证拷出时窗口行还在环形槽里); 没有返回 INT_MAX
-    for (int i = CP_next; i < CP_n; i++)
-        if (CP_pos[i] > cur && CP_win[i]) return CP_pos[i];
-    return 0x7fffffff;
-}
-
-void cache_crossed(int watermark) { // prefill 每个 chunk 对后调用: 把已算完的输入点拷出入队 (chunk 已在写窗口的点处截断, 窗口覆盖线 watermark-8192 在窗口之外)
+void cache_crossed(int watermark) { // prefill 每个 chunk 对后调用: 把已算完的输入点拷出入队 (环形余量保证窗口行此刻还在槽里, 见文件头)
     while (CP_next < CP_n && CP_pos[CP_next] <= watermark) {
         int i = CP_next++;
         if (CP_exist[i]) continue;

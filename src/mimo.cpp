@@ -33,7 +33,8 @@ const int N_HEAD = 128, KV_H = 8, HD = 192, VHD = 128;
 const int QKV_N = 27136, O_K = 16384; // qkv 融合行数 (q 24576 | k 1536 | v 1024), o_proj k = 128*128
 const int FF_DENSE = 16384, FF_EXP = 2048, N_EXP = 384, TOPK = 8;
 const int WIN = 128; // SWA 窗口 (含当前 token)
-const int SWA_RS = 8192; // SWA 层 KV 环形槽数 (2 的幂; >= prefill chunk + 窗口, 否则 chunk 内晚 token 覆写早 token 窗口)
+const int SWA_RS = 16384; // SWA 层 KV 环形槽数 (2 的幂; >= prefill chunk + 窗口, 否则 chunk 内晚 token 覆写早 token 窗口;
+// 16384 的余量还保证前缀缓存的窗口块在 chunk 对结束后拷出时仍在槽里: 余量 16384-128 >= 最大拷出滞后 8191, 无需在缓存点处截断 chunk)
 const float EPS_LN = 1e-5f, VSCALE = 0.612f, ROUTE_SCALE = 1.0f;
 const float SCALE = 0.07216878364870322f; // 192^-0.5
 const float THETA_FULL = 1e7f, THETA_SWA = 1e4f;
@@ -696,9 +697,7 @@ void mimo_prefill(const int* toks, int n, float* out_logits) {
     while (done < n) {
         if (G_gen_cancel.load()) { Cu::sync(); return; } // 引擎取消 (out_logits 不写, gen_run 不会再用)
         int T1 = n - done < Npu::PF_T ? n - done : Npu::PF_T;
-        if (int lim = Cache::next_point(G_pos) - G_pos; lim < T1) T1 = lim; // chunk 在缓存点处截断 (拷出时 SWA 窗口行必须还在环形槽里; 不用缓存时 next_point 恒 INT_MAX)
         int T2 = G_pf_pipe ? (n - done - T1 < Npu::PF_T ? n - done - T1 : Npu::PF_T) : 0;
-        if (int lim = Cache::next_point(G_pos + T1) - (G_pos + T1); lim < T2) T2 = lim;
         prefill_pair(toks + done, T1, T2 ? toks + done + T1 : nullptr, T2);
         done += T1 + T2;
         lastT = T2 ? T2 : T1;
