@@ -8,11 +8,11 @@ MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注�
 
 - ✅ decode 端到端 (GPU + 8 芯 NPU): 浅 ctx **~27 ms/token (37 tok/s)**; 相位分解 (MIMO_PROF=1): GPU 注意力链 11.1 + 等 NPU 12.3 (178µs/层) + 路由 2.1 + 归约 0.4
 - ✅ NPU 片上严格 2.625 bpw (每芯 41.0GB): 不存 W2 修正平面, Σu 由 **m=2 mmad 的第二行 (全 1 向量) 同条指令现算** (C0−128·C1 整数域精确, 精度优于存 f32 W2); 单芯单测 gu/down vs f64 相对 <1e-6, hrep 逐字节一致, 整层链 125.8µs = gu 69.8 + down 53.4 (300 Gw/s; 存 W2 版 119µs, 2.625 的代价 ~6%)
-- ✅ KV 全 Q8_0 (ggml 语义) + SWA 层 2048 槽环形 (窗口 128): **1M ctx = 28.9GB, 默认 MIMO_CTX=1048576**
+- ✅ KV 全 Q8_0 (ggml 语义) + SWA 层 8192 槽环形 (窗口 128, 槽数 >= prefill chunk + 窗口): **1M ctx = 29.9GB, 默认 MIMO_CTX=1048576**
 - ✅ 正确性: 逐层对照 vs 官方 bf16 modeling (同路由下层 0-55 rel ≤0.008, 最终 logits GPU 路径 top1 一致/KL 9e-5, NPU 路径 (A8) top1 一致/KL ~1.4e-3); 自写 tokenizer 与官方逐 id 一致
-- ✅ OpenAI 兼容服务 (server.py, 见 [docs/server.md](docs/server.md)): 思考开关 / 续写 (含思考中) / temperature / seed / 流式 / 输出 token 缓存, C++ 生成队列 (每 token 零 python 调用) + 采样快路径 (GPU 统计 k_lstat, ~0.09ms, 与全量路径逐 seed 一致); 不支持函数调用 / 自定义采样 / 磁盘前缀缓存
+- ✅ OpenAI 兼容服务 (server.py, 见 [docs/server.md](docs/server.md)): 思考开关 / 续写 (含思考中) / temperature / seed / 流式 / 输出 token 缓存, C++ 生成队列 (每 token 零 python 调用) + 采样快路径 (GPU 统计 k_lstat, ~0.09ms, 与全量路径逐 seed 一致); 不支持函数调用 / 自定义采样
 - ✅ 多模态输入 (mimo_mm.py): 图片 / 视频 (有音轨一定带声音, 时间戳交错) / 音频, 官方三塔 bf16 CUDA ~3GB + 自实现预处理 (ffmpeg 解码 + 自写 mel/重采样), 上限按官方 API (fps=2 固定 / 2048 帧 / 131072 token / 单帧 300 token), 只支持 base64 且只能在 user 消息; 媒体转换缓存按 sha256 落盘 (mtime = 最后使用); 合成媒体实测: 红圆/彩条视频/正弦音全部识别正确
-- ⏳ 待做: 磁盘前缀缓存
+- ✅ 磁盘前缀缓存 (src/cache.h, 结构同 glm): 缓存点在每个 `<|im_end|>` 之前, 输出点任何结束方式都写; direct IO + 多线程读写流水; 全注意力层整段 + SWA 窗口块 (完整 128 行, 按 qwen state 稀疏规则存, 阈值 1024/256, 命中回退到最近窗口点); 媒体块按内容 sha256 进 key; 命中与不缓存逐 token 一致 (tests/test_prefix_cache.py)
 
 ## 用法
 
@@ -26,7 +26,7 @@ python -u server.py --port 8002 --cache-dir ../mimo_cache      # OpenAI 兼容�
 
 ## 设备分工与显存/容量账
 
-- GPU (RTX 6000D 89.8GB): 注意力 qkv/o q4_K (10.7GB) + 层0 dense + embed q4_K + lm_head Q8_0 (加载期从 q6_K 转) + 路由 f32 + 全部 KV。**KV = Q8_0 四平面 (值 u8 + 块 scale fp16), 全注意力层 (10 个) 全长 + SWA 层 (60 个) 2048 槽环形 (窗口 128)**: 1M ctx 共 28.9GB
+- GPU (RTX 6000D 89.8GB): 注意力 qkv/o q4_K (10.7GB) + 层0 dense + embed q4_K + lm_head Q8_0 (加载期从 q6_K 转) + 路由 f32 + 全部 KV。**KV = Q8_0 四平面 (值 u8 + 块 scale fp16), 全注意力层 (10 个) 全长 + SWA 层 (60 个) 8192 槽环形 (窗口 128)**: 1M ctx 共 29.9GB
 - NPU (8x 310P3, 每芯可分配 48.2GB): 每芯 41.0GB = 69 层 x384 专家 x1.477MiB (gate/up 各 256 行 + down 256 列切片, 严格 2.625 bpw)
 - 未来 6x 300i duo / W4A8 g128: 芯数/格式常量 + repack_w2.h 打包 + enqueue_layer kernel 选择集中在 src/npu.h; down kernel 的 2 组/芯切片假设需配套改 (12 芯时 2048 不整除, gu/down 切分要重设计)
 
@@ -34,7 +34,7 @@ python -u server.py --port 8002 --cache-dir ../mimo_cache      # OpenAI 兼容�
 
 - `src/` — `mimo.cpp` (host 主体 + 采样 + 生成队列) + `kernels.cu` (CUDA: q4_K/Q8_0 gemv, GQA+SWA+sink flash-decoding 注意力, rope, W2 affine 回退 gemv) + `kernels_mimo_npu.cpp` (Ascend C: W2A8 affine gu/down + doorbell) + `npu.h` (8 芯调度 + 加载期 repack) + `repack_w2.h` + `bar.h` + `cu.h`; `compile.sh` 一键编译 `libmimo.so` (需 CANN_HOME + conda env local_llm 的 nvcc)
 - `mimo.py` — ctypes 包装 (init/step/step_dbg/kvrow/route + generate 生成队列); `mimo_tok.py` — 自实现 tokenizer; `server.py` — OpenAI 兼容服务 ([docs/server.md](docs/server.md)); `mimo_mm.py` — 多模态编码 (官方三塔 + 预处理 + 媒体缓存); `tools/` — 静态 ffmpeg (`get_ffmpeg.sh` 从本仓库 [release](https://github.com/jtc1246/mimo-v2.6-pro-mixed/releases/tag/ffmpeg) 下载, 二进制不进 git); python 依赖见 `requirements.txt` (与 glm/qwen 同一 conda 环境)
-- `tests/` — `ref_dump.py` (官方 modeling + checkpoint 的逐层参考 dump, conda env quant, 支持 --force-route 同路由对照) + `test_layer.py` (引擎逐层对照) + `test_gen.py` (贪心生成 vs generate_final 历史输出) + `npu_w2moe/` (NPU 单芯专家链单测 + 压测) + server 测试 (`test_tok.py` / `test_template.py` / `test_continue.py` / `test_tokdb.py` / `test_asis.py` / `test_sample.py` / `test_server.py`, 见 docs/server.md 第 5 节)
+- `tests/` — `ref_dump.py` (官方 modeling + checkpoint 的逐层参考 dump, conda env quant, 支持 --force-route 同路由对照) + `test_layer.py` (引擎逐层对照) + `test_gen.py` (贪心生成 vs generate_final 历史输出) + `npu_w2moe/` (NPU 单芯专家链单测 + 压测) + server 测试 (`test_tok.py` / `test_template.py` / `test_continue.py` / `test_tokdb.py` / `test_asis.py` / `test_sample.py` / `test_prefix_cache.py` / `test_server.py`, 见 docs/server.md 第 5 节)
 
 ## W2A8 affine NPU 格式要点
 

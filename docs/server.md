@@ -17,7 +17,7 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 | `--gpu` | 0 | CUDA GPU 编号 (引擎与多模态塔同卡) |
 | `--ctx` | 引擎默认 (1048576) | 最大上下文 (prompt + 输出), 即 MIMO_CTX |
 | `--model-name` | mimo-v2.6-pro | 对外模型名; 请求里的 model 不校验 |
-| `--cache-dir` | 不启用 | 缓存目录: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/); 磁盘前缀缓存还没做, 以后也放这里 |
+| `--cache-dir` | 不启用 | 缓存目录: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/) + 磁盘前缀缓存 (见第 5 节) |
 | `--no-multimodal` | 关 | 整体关闭多模态 (图片/视频/音频三个一起): 塔权重不加载, 请求带媒体直接 400 |
 
 推理引擎是单序列全局状态, 请求用全局锁串行, 并发请求在 python 排队 (流式请求先回响应头, 排队不会超时)。生成是 glm/qwen 那样的队列结构 (单序列版): `mimo_generate` 启动 C++ 后台线程 (prefill + decode + 采样), token 写进队列, python 只用 `mimo_next` 阻塞批量取 (**每 token 没有 python 调用**); 客户端断开时 `mimo_cancel` 取消, prefill 的 chunk 之间和 decode 的每个 token 处都检查。
@@ -28,7 +28,7 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 
 支持: `messages` (role: system / developer / user / assistant, content 字符串或分段列表: text / image_url / video_url / input_audio), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking` (也接受放在 `chat_template_kwargs` 里; `reasoning_effort` 只接受 none / minimal 表示关闭思考, 其它值 400 — 本模型没有 effort)。其余字段忽略。
 
-**不支持** (带了直接 400): 函数调用 (`tools` / 消息里的 `tool_calls` / tool 消息)、自定义采样 (`sampler_cpp` / `sample_options`)、媒体分段上的 `fps` / `media_resolution` 字段 (见第 3 节)。磁盘前缀缓存未实现, usage 里没有 cached_tokens 等字段。
+**不支持** (带了直接 400): 函数调用 (`tools` / 消息里的 `tool_calls` / tool 消息)、自定义采样 (`sampler_cpp` / `sample_options`)、媒体分段上的 `fps` / `media_resolution` 字段 (见第 3 节)。
 
 采样默认值是 MiMo 官方 (generation_config / README Recommended sampling): temperature 1.0, top_p 0.95 (top_k / min_p / presence_penalty 关闭)。采样在 C++ 里 (`mimo_sample_spec`), 过滤语义与顺序按 HF transformers: presence_penalty → temperature → top_k → top_p → min_p; 可采样集合 = 普通文本 [0, 151643) + 当前状态的特殊 token (见下); 其余控制 token 不参与采样。结束 token 按官方 generation_config 三个: `<|endoftext|>` `<|im_end|>` `<|mimo_audio_eod|>`。
 
@@ -68,13 +68,24 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 - MiMo 模板比 glm/qwen 干净: 消息之间没有分隔换行 (`<|im_end|>` 直接接 `<|im_start|>`), assistant 轮固定 `<|im_start|>assistant\n<think>` + 思考 + `</think>` + 正文 + `<|im_end|>`, **模板本身不做任何 strip** — 所以本服务与官方渲染没有有意偏差 (唯一差别是上面的防注入); 输入输出全部原样, 无 strip / 无补换行 / 不丢字节 (tests/test_asis.py)
 - 历史里非思考轮次 (没有 `reasoning_content` 字段) 渲染成 `<think></think>` + 正文, 与模板一致
 
-## 5. 缓存目录: 输出 token 缓存
+## 5. 缓存目录: 输出 token 缓存 + 磁盘前缀缓存
 
 - 缓存目录规则与 glm/qwen 相同: 必须是 (不存在且上级存在) / 空目录 / 有 cache.lock 的目录, flock 独占, 被占用时打印占用者 (/proc/locks) 并退出; tmp/ 启动时清空
 - 输出 token 缓存 `output_tokens.sqlite3`: 每行 (文本 utf-8 的 sha256 → 生成时的 token 序列, 每个 3 字节小端), 生成结束 (含客户端断开) 时思考和正文各存一行
-- build_tokens 时每段正文先查这个缓存, 命中就直接用生成时的 token 序列 (之前的结构文本单独分词): 解决 BPE 重新分词与生成序列不同的问题, 多轮的 prompt token 与上一轮实际算过的 KV 逐 token 一致, 也是将来磁盘前缀缓存命中输出点的前提
-- 磁盘前缀缓存 (KV 落盘) 未实现, 实现后 KV 文件也放这个目录
+- build_tokens 时每段正文先查这个缓存, 命中就直接用生成时的 token 序列 (之前的结构文本单独分词): 解决 BPE 重新分词与生成序列不同的问题, 多轮的 prompt token 与上一轮实际算过的 KV 逐 token 一致, 也是磁盘前缀缓存命中输出点的前提
+
+### 磁盘前缀缓存 (KV 落盘, src/cache.h)
+
+整体与 [glm5.3-mixed](https://github.com/jtc1246/glm5.3-mixed) 相同 (写入/加载的线程结构、direct IO、失效覆盖、无清理), 本节只写 MiMo 的差异:
+
+- **缓存点**: 每个 `<|im_end|>` 之前 (消息边界, mimo.py cache_plan)。输出缓存点 = prompt + 输出 (不含结束 token, 它没算进 KV): 下一轮 prompt 里的 `<|im_end|>` 正好接在这个位置, 所以**任何结束方式 (正常 / 长度上限 / 客户端断开) 都会写输出点**, 配合输出 token 缓存精确还原, 下一轮可整体命中
+- **媒体**: key 序列化时每个媒体块 (结构 + 时间戳 + 占位的整块 token) 换成 `int32 [-1, token 数]` + 原始字节 sha256 (32 字节) — 占位 token 的 embedding 由媒体内容决定, 同样的 token 布局不同内容必须区分开。媒体没有自己的缓存点, 与所在的 user 消息同一段; 命中段内的媒体不需要 embedding 注入 (prefill 从命中位置开始, 注入自动跳过之前的占位)
+- **目录/文件**: 每点一个目录 `<dir>/ab/cd/<64 hex key>`: `metadata.txt` (文本, 最后写, 末行 END 才有效; 含模型标识, 不一致视为无效) + `kvcache.bin` (本段 KV, direct IO)。文件 = [SWA 窗口块预留区 20889600B] + 全注意力层子段依次存放 (大输入段按 8192 token 切, 输出按 1024 token 增量追加), 每块补齐 4096。全注意力层 (10 层) 每 token 27200B (Q8_0 四平面: K 量化值/scale + V 量化值/scale)
+- **SWA 层** (60 层, 8192 槽环形, 窗口 128): 从位置 pos 继续需要 [pos-128, pos) 的窗口行, 窗口块 = 该点的完整窗口 min(pos, 128) 行 (跨段自包含, ≤20.9MB ≈ 768 token 的子段字节)。**按 qwen 的 state 稀疏规则保存 (阈值 1024/256, qwen 是 2048/512, 其余相同)**: 所在 1024 块 (按 pos-1) 内的第一个缓存点写 (首点恒写); prompt 最后一个点和输出点另外在距上一个有窗口的点 ≥256 时也写; 已有效存在的点不重写也不补 (metadata 的 swa_rows, 0 = 没写)。**命中 = 链有效前缀内从后往前第一个自身有窗口块的点** (KV 每点都有, 无窗口的点不能作继续点), 之后的 KV 段重算重写 (回退 <1024+256 token); 窗口块只加载命中终点那一个。拷出时窗口行必须还在槽里: prefill 的 chunk 在要写窗口的点处截断 (覆盖线 watermark-8192 在窗口之外, 无窗口的点不截断); 输出点在结束时拷, 末尾 128 行永远是最新写入
+- **一致性**: KV 盘上按量化字节原样往返, 命中后与不缓存的输出逐 token 一致 (tests/test_prefix_cache.py)。例外: 多轮命中输出点时用的是生成时的逐 token KV, 与"不开缓存把上轮输出重新批量 prefill"有量化噪声级差异 (批量 vs 逐 token 的已知结论), 贪心可能分叉 — 缓存路径更忠实, 非 bug
+- **usage**: `prompt_tokens_details` = {cached_tokens (命中), uncached_tokens, cache_written_tokens (输入新写入)}, `completion_tokens_details` = {cache_written_tokens (输出点写入)}
+- **回退兼容**: 输出点 key 在结束时用最终 token 序列一次算出 (不依赖生成过程), 输出 KV 追加以"已确认位置"为参数 — 将来加自定义采样的 enable_backward 时只需把该参数换成已确认位置
 
 ## 6. 测试
 
-tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_sample.py` (host 统计快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_sample_gpu.py` (GPU 统计快路径 vs 全量, 需要引擎), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存)。
+tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_prefix_cache.py` (磁盘前缀缓存端到端: 媒体 plan + 写入/命中/短消息 SWA 窗口拼接/大段/长输出, 直接加载引擎), `test_sample.py` (host 统计快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_sample_gpu.py` (GPU 统计快路径 vs 全量, 需要引擎), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存)。

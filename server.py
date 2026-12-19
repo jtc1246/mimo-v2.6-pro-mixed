@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # OpenAI 兼容 chat completions 服务: 支持 system / 多轮、temperature、seed、enable_thinking、续写 (最后一条是 assistant)、
 # 多模态输入 (图片 image_url / 视频 video_url / 音频 input_audio, 只支持 base64 data URL, 只能在 user 消息里; --no-multimodal 整体关闭), 其余参数忽略
-# 不支持: 函数调用 (tools)、自定义采样、磁盘前缀缓存 (缓存目录放 输出 token 缓存 + 媒体转换缓存, 目录规则与 glm/qwen 相同)
+# 缓存目录放 输出 token 缓存 + 媒体转换缓存 + 磁盘前缀缓存 (KV 落盘, src/cache.h), 目录规则与 glm/qwen 相同; 不支持: 函数调用 (tools)、自定义采样
 # 推理引擎是单序列全局状态 (NPU+CUDA 混合), 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错
 # 分词全部用自己的 mimo_tok: 控制 token 只按 id 插入, 正文只按文本分词 (不可能产生控制 token)
 import os, sys, json, time, uuid, base64, codecs, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
@@ -103,7 +103,7 @@ def media_part(it): # 媒体分段 -> ("m", 块 token 序列, embedding f32 (n, 
         ids, embd, key = G_mm.convert(kind, data)
     except G_mm.MediaError as e:
         raise BadRequest(f"{ty} 处理失败: {e}")
-    return ("m", ids, embd)
+    return ("m", ids, embd, key)
 
 
 def render_content(content, media_ok=False): # 返回片段列表: ("u", 字符串) 正文, ("m", 块 token, embedding) 媒体 (只允许出现在 user 消息)
@@ -132,12 +132,13 @@ def build_tokens(msgs, enable_thinking, cont=None, cont_out=None, mm_out=None): 
     # 正文只用 mimo_tok.encode 按文本分词 (不可能产生控制 token), 控制 token 由这里按 id 插入; 每段正文先查输出 token 缓存, 查到就直接用生成时的 token 序列
     # cont: 续写 ("content" / "reasoning", build_prompt 算好): 结尾的 assistant 轮不闭合、不加生成提示, 模型从提交的内容往后继续
     # cont_out: 续写时传入 dict, 返回被续字段的文本 (text) 和它在 prompt 里的 token (ids), 结束后与生成部分拼接存回输出 token 缓存
-    # mm_out: 传入 dict 时收集媒体注入信息: pos = 各占位 token 在 prompt 里的绝对位置 (升序), embd = 各媒体块的 embedding 列表 (与 pos 顺序对应)
+    # mm_out: 传入 dict 时收集媒体注入信息: pos = 各占位 token 在 prompt 里的绝对位置 (升序), embd = 各媒体块的 embedding 列表 (与 pos 顺序对应),
+    #         blocks = 各媒体块的 (起始位置, token 数, 内容 sha256 hex) (前缀缓存 cache_plan 用)
     if cont_out is None:
         cont_out = {}
     if mm_out is None:
         mm_out = {}
-    mm_out.update(pos=[], embd=[])
+    mm_out.update(pos=[], embd=[], blocks=[])
     C = mimo_tok.CTL
     IM_S, IM_E, T, TE = C["<|im_start|>"], C["<|im_end|>"], C["<think>"], C["</think>"]
     seq = [] # str: 结构文本, ("u", str): 正文, ("c", str): 续写段, ("m", 块 token, embd): 媒体块, int: 控制 token
@@ -172,6 +173,7 @@ def build_tokens(msgs, enable_thinking, cont=None, cont_out=None, mm_out=None): 
                 base = len(ids)
                 mm_out["pos"] += [base + k for k, t in enumerate(x[1]) if t in MM_PADS]
                 mm_out["embd"].append(x[2])
+                mm_out["blocks"].append((base, len(x[1]), x[3]))
                 ids += x[1]
                 continue
             hit = tokdb_get(x[1])
@@ -296,21 +298,25 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     if mm_out["pos"]:
         mm_pos = np.asarray(mm_out["pos"], dtype=np.int32)
         mm_embd = np.concatenate(mm_out["embd"]).astype(np.float32, copy=False) # (占位数, 6144), 与 pos 一一对应
+    cache = mimo.cache_plan(ids, mm_out["blocks"]) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界, 媒体块用内容 sha256)
     return {"ids": ids, "thinking": enable_thinking, "think": think, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
-            "mm_pos": mm_pos, "mm_embd": mm_embd, "n_media": len(mm_out["embd"]),
+            "mm_pos": mm_pos, "mm_embd": mm_embd, "n_media": len(mm_out["embd"]), "cache": cache,
             "sampling": sp, "seed": seed, "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
-def make_usage(p, n_out): # OpenAI 格式的 usage (没有前缀缓存, 只有三个计数)
+def make_usage(p, n_out): # OpenAI 格式的 usage (生成结束后调用); cached_tokens 用 OpenAI 的名字, 其余是前缀缓存统计
+    hit, w_in, w_out = mimo.cache_stats() if p["cache"] is not None else (0, 0, 0)
     n_in = len(p["ids"])
-    return {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out}
+    return {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out,
+            "prompt_tokens_details": {"cached_tokens": hit, "uncached_tokens": n_in - hit, "cache_written_tokens": w_in},
+            "completion_tokens_details": {"cache_written_tokens": w_out}}
 
 
 def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
     if len(p["ids"]) >= mimo.ctx():
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {mimo.ctx()}")
     g = mimo.generate(p["ids"], mimo.ctx() - len(p["ids"]), think=p["think"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)),
-                      mm_pos=p["mm_pos"], mm_embd=p["mm_embd"], **p["sampling"])
+                      mm_pos=p["mm_pos"], mm_embd=p["mm_embd"], cache=p["cache"], **p["sampling"])
     try:
         yield from g
     finally:
@@ -483,7 +489,7 @@ def main():
     p.add_argument("--gpu", type=int, default=0, help="CUDA GPU 编号 (引擎与多模态塔同卡)")
     p.add_argument("--ctx", type=int, default=None, help="最大上下文 (prompt + 输出), 默认用引擎默认值 (MIMO_CTX 环境变量, 1048576)")
     p.add_argument("--model-name", default="mimo-v2.6-pro", help="对外返回的模型名; 请求里的 model 不校验")
-    p.add_argument("--cache-dir", default=None, help="缓存目录, 不指定则不启用: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/), 磁盘前缀缓存后续放这里")
+    p.add_argument("--cache-dir", default=None, help="缓存目录, 不指定则不启用: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/) + 磁盘前缀缓存 (KV 落盘)")
     p.add_argument("--no-multimodal", action="store_true", help="整体关闭多模态 (图片/视频/音频): 塔权重不加载, 请求带媒体直接 400")
     G_args = p.parse_args()
     if G_args.tokenizer is None:
@@ -494,9 +500,9 @@ def main():
     if G_args.cache_dir is not None:
         G_cache_dir = open_cache_dir(G_args.cache_dir)
         open_tokdb(G_cache_dir)
-        log(f"ℹ️ 缓存目录 {G_cache_dir} (输出 token 缓存 + 媒体转换缓存)")
+        log(f"ℹ️ 缓存目录 {G_cache_dir} (输出 token 缓存 + 媒体转换缓存 + 磁盘前缀缓存)")
     mimo_tok.load(G_args.tokenizer)
-    mimo.init(G_args.model_dir, G_args.gpu)
+    mimo.init(G_args.model_dir, G_args.gpu, cache_dir=G_cache_dir)
     if not G_args.no_multimodal: # 引擎之后加载 (引擎显存固定分配; 这里加载塔权重显存不够就让 torch 报错退出)
         import mimo_mm
         tmp = os.path.join(G_cache_dir, "tmp") if G_cache_dir else "/dev/shm/mimo_media_tmp" # 解码临时文件 (用完即删)

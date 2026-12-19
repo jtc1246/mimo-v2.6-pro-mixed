@@ -18,6 +18,7 @@
 #include <vector>
 #include "cu.h"
 #include "npu.h"
+#include "cache.h"
 
 using std::string;
 using std::vector;
@@ -695,11 +696,14 @@ void mimo_prefill(const int* toks, int n, float* out_logits) {
     while (done < n) {
         if (G_gen_cancel.load()) { Cu::sync(); return; } // 引擎取消 (out_logits 不写, gen_run 不会再用)
         int T1 = n - done < Npu::PF_T ? n - done : Npu::PF_T;
+        if (int lim = Cache::next_point(G_pos) - G_pos; lim < T1) T1 = lim; // chunk 在缓存点处截断 (拷出时 SWA 窗口行必须还在环形槽里; 不用缓存时 next_point 恒 INT_MAX)
         int T2 = G_pf_pipe ? (n - done - T1 < Npu::PF_T ? n - done - T1 : Npu::PF_T) : 0;
+        if (int lim = Cache::next_point(G_pos + T1) - (G_pos + T1); lim < T2) T2 = lim;
         prefill_pair(toks + done, T1, T2 ? toks + done + T1 : nullptr, T2);
         done += T1 + T2;
         lastT = T2 ? T2 : T1;
         lastbi = T2 ? 1 : 0;
+        Cache::cache_crossed(G_pos); // 已算完的缓存点后台拷出写盘 (不启用时是空操作)
     }
     if (G_prof_lv && G_pfprof_n) {
         fprintf(stderr, "ℹ️ pf prof(每 moe 层 ms): gpu前段 %.1f 路由 %.1f 等npu %.1f 归约 %.1f (%d 层批)\n", G_pfprof[0] / G_pfprof_n * 1e3, G_pfprof[1] / G_pfprof_n * 1e3, G_pfprof[3] / G_pfprof_n * 1e3, G_pfprof[4] / G_pfprof_n * 1e3, G_pfprof_n);
@@ -1014,7 +1018,7 @@ int mimo_sample(const float* logits, float temperature, int top_k, float top_p, 
 
 } // extern "C"
 
-// ==== 生成引擎 (与 glm5.3-mixed 的队列结构相同, 单序列, 无 wasm/工具/前缀缓存): mimo_generate 把任务交给常驻生成线程 (prefill + decode + 采样),
+// ==== 生成引擎 (与 glm5.3-mixed 的队列结构相同, 单序列, 无 wasm/工具; 磁盘前缀缓存见 cache.h): mimo_generate 把任务交给常驻生成线程 (prefill + decode + 采样),
 // token 写进队列, 每 token 无 python 调用; mimo_next 阻塞取一批 (返回 0 = 生成结束且队列已取完); mimo_cancel 取消 ====
 namespace {
 
@@ -1029,11 +1033,16 @@ struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, ma
 vector<int> G_gen_toks; // 本次生成的 prompt
 vector<int> G_gen_out; // 本次生成的输出 (presence_penalty 的 hist)
 vector<float> G_gen_lg; // 生成线程的 logits 缓冲
+int G_gen_ncp = 0; // 本次生成的缓存点数 (0 = 不用缓存)
+vector<int> G_gen_cpos; // 缓存点位置
+vector<uint8_t> G_gen_chash, G_gen_ckey; // 各 n*32
 
 void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次); 每次都是全新对话
     G_pos = 0;
     if (G_gen_lg.empty()) G_gen_lg.resize(VOCAB);
-    mimo_prefill(G_gen_toks.data(), (int)G_gen_toks.size(), G_gen_lg.data());
+    G_pos = Cache::cache_begin(G_gen_toks.data(), (int)G_gen_toks.size(), G_gen_ncp, G_gen_cpos.data(), G_gen_chash.data(), G_gen_ckey.data()); // 命中的前缀直接从盘加载
+    mimo_prefill(G_gen_toks.data() + G_pos, (int)G_gen_toks.size() - G_pos, G_gen_lg.data());
+    Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
     G_mm_n = 0; // 媒体注入只发生在 prefill; python 的缓冲之后可能失效, 立即清
     G_gen_out.clear();
     int phase = G_ga.think;
@@ -1057,7 +1066,9 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次); 每次�
         G_gq_cv.notify_all();
         if (t == EOS0 || t == EOS1 || t == EOS2) break; // 结束 token (只在 phase 0 可采样)
         mimo_step(t, G_gen_lg.data());
+        Cache::cache_out_flush(G_pos, false); // 输出 KV 定期后台追加 (将来有回退时这里只能传已确认的位置, 见 cache.h 文件头)
     }
+    Cache::cache_finish(G_gen_out.data(), (int)G_gen_out.size(), G_pos); // 写输出缓存点并等全部写完, 之后才报结束
     if (Npu::G_npu_on) Npu::workers_run(false); // 请求结束: NPU worker 停靠, 空闲不烧 CPU
 }
 
@@ -1080,10 +1091,11 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
 extern "C" {
 
 void mimo_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new,
-                   const int* mm_pos, const float* mm_embd, int mm_n) {
+                   const int* mm_pos, const float* mm_embd, int mm_n, int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key) {
     // think: 0 正文模式 (不思考 / 正文续写), 1 思考模式从头 (先出 <think>), 2 思考中续写; 结束 token / 思考规则和采样都在 C++ 里
     // mm_pos/mm_embd: 媒体占位 token 的绝对位置 (升序) 与 f32 embedding 行 (mm_n, D), prefill 时覆盖 embed 查表结果;
     // 两个缓冲不拷贝 (可能很大), 调用方 (mimo.py generate) 必须持有到生成结束; 不用传 0/空
+    // n_cp 等是前缀缓存点 plan (mimo.py cache_plan), 不用缓存传 0/空
     {
         std::unique_lock<std::mutex> lk(G_gq_mu);
         G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
@@ -1095,6 +1107,12 @@ void mimo_generate(const int* toks, int n, float temperature, int top_k, float t
         G_mm_embd = mm_embd;
         G_mm_n = mm_n;
         G_ga = {temperature, top_p, min_p, presence_penalty, top_k, think, max_new};
+        G_gen_ncp = n_cp;
+        if (n_cp > 0) {
+            G_gen_cpos.assign(cp_pos, cp_pos + n_cp);
+            G_gen_chash.assign(cp_hash, cp_hash + (size_t)n_cp * 32);
+            G_gen_ckey.assign(cp_key, cp_key + (size_t)n_cp * 32);
+        }
         G_gq.clear();
         G_gq_rd = 0;
         G_gen_done = false;
@@ -1113,5 +1131,16 @@ int mimo_next(int* buf, int cap) {
 }
 
 void mimo_cancel() { G_gen_cancel.store(1); }
+
+void mimo_cache_init(const char* dir) { // mimo_init 之后调用; 模型标识 = 权重目录名 + shared 权重字节数 (换权重/量化需要换缓存目录)
+    char tag[320];
+    struct stat st = {};
+    stat((G_dir + "/shared.safetensors").c_str(), &st);
+    string base = G_dir.substr(G_dir.find_last_of('/') + 1);
+    snprintf(tag, sizeof(tag), "mimo-v26-mixed %s shared=%lld kv=q8_0 v1", base.c_str(), (long long)st.st_size);
+    Cache::cache_init(dir, tag, G_kq, G_ks, G_vq, G_vs, G_kvoff, IS_SWA, N_LAYER, WIN, SWA_RS, KV_H * HD, (KV_H * HD / 32) * 2, KV_H * VHD, (KV_H * VHD / 32) * 2);
+}
+
+void mimo_cache_stats(int* out) { Cache::cache_stats(out); } // [命中 token, 输入写入 token, 输出写入 token]
 
 } // extern "C"
