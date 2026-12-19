@@ -13,7 +13,7 @@
 // 不需要在缓存点处截断 (全注意力层子段更不会被覆盖); 输出点在 finish 时拷窗口, 末尾 128 行永远是最新写入, 天然安全
 // 线程: 一个写盘线程, 只做文件 IO (Job 自包含: 路径/元数据文本/数据都在生成线程拷好); 加载读盘是 RD_TH 个常驻 worker, SWA 块一个任务 + 子段按 RD_CHUNK 切块一次性入队 (RD_WIN 限内存), 生成线程按块序消费 h2d, 读/传流水; 所有 GPU 拷贝在生成线程
 // 时序: 第一个 token 之前等输入点全部写完 (pf_done), 结束 (含取消) 前等全部写完 (finish); 写盘慢只会压后台队列 (有字节上限), 不阻塞计算
-// 回退兼容 (自定义采样的 enable_backward, 本引擎还没有): 输出点 key 在 finish 时用最终 token 序列算 (不依赖生成过程), out_flush 以"已确认位置"为参数 — 将来回退模式只需传 min(G_pos, base+committed)
+// 回退 (自定义采样的 enable_backward): 输出点 key 在 finish 时用最终 token 序列算 (不依赖生成过程), out_flush 以"已确认位置"为参数 (gen_run 传 min(G_pos, base+committed), 已确认的不会再被回退)
 #include <algorithm>
 #include <cerrno>
 #include <condition_variable>

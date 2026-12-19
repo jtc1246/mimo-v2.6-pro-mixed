@@ -19,6 +19,7 @@
 #include "cu.h"
 #include "npu.h"
 #include "cache.h"
+#include "wasm_sampler.h"
 
 using std::string;
 using std::vector;
@@ -1018,7 +1019,7 @@ int mimo_sample(const float* logits, float temperature, int top_k, float top_p, 
 
 } // extern "C"
 
-// ==== 生成引擎 (与 glm5.3-mixed 的队列结构相同, 单序列, 无 wasm/工具; 磁盘前缀缓存见 cache.h): mimo_generate 把任务交给常驻生成线程 (prefill + decode + 采样),
+// ==== 生成引擎 (与 glm5.3-mixed 的队列结构相同, 单序列; 磁盘前缀缓存见 cache.h, 自定义采样见 wasm_sampler.h): mimo_generate 把任务交给常驻生成线程 (prefill + decode + 采样),
 // token 写进队列, 每 token 无 python 调用; mimo_next 阻塞取一批 (返回 0 = 生成结束且队列已取完); mimo_cancel 取消 ====
 namespace {
 
@@ -1036,16 +1037,64 @@ vector<float> G_gen_lg; // 生成线程的 logits 缓冲
 int G_gen_ncp = 0; // 本次生成的缓存点数 (0 = 不用缓存)
 vector<int> G_gen_cpos; // 缓存点位置
 vector<uint8_t> G_gen_chash, G_gen_ckey; // 各 n*32
+char G_gen_err[768] = {}; // 自定义采样出错时的原因 (生成结束后 mimo_gen_error 给 python)
+vector<uint8_t> G_gen_wasm, G_gen_cdata; // 自定义采样模块与 custom_data (mimo_generate 里拷贝; wasm 空 = 内置采样)
+bool G_wasm_loaded = false; // 上一个实例还在 (下个请求不用自定义采样时卸载)
+vector<float> G_bw_lg; // 回退模式: 最近 backward_max_steps + 1 个位置的 logits, 第 p 个位置 (已算 p 个 token 之后的 logits) 在 [p % 项数], 按需扩大
+
+int wasm_check(bool ok, int tok, const int* spec, int ns, int allow_text) { // 自定义采样的结果: 出错或返回值不在当前可采样集合 (与内置采样相同, 含思考与工具调用状态机) 时返回 -1, 原因写在 G_gen_err
+    if (!ok) {
+        snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::error());
+        return -1;
+    }
+    if (tok >= 0 && tok < N_TEXT && allow_text) return tok;
+    for (int j = 0; j < ns; j++)
+        if (tok == spec[j]) return tok;
+    char lst[64];
+    int o = 0;
+    for (int j = 0; j < ns; j++) o += snprintf(lst + o, sizeof(lst) - o, "%s%d", j ? " / " : "", spec[j]);
+    snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回了不允许的 token %d (当前位置只允许%s特殊 token %s)", tok, allow_text ? "普通文本 [0, 151643) 和" : "", lst);
+    return -1;
+}
 
 void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次); 每次都是全新对话
     G_pos = 0;
     if (G_gen_lg.empty()) G_gen_lg.resize(VOCAB);
+    bool wasm = !G_gen_wasm.empty();
+    if (wasm) { // 自定义采样: 新实例 + sampler_init; 失败则不 prefill, 本请求没有任何 token
+        G_wasm_loaded = true;
+        if (!WasmSampler::load(G_gen_wasm.data(), (uint32_t)G_gen_wasm.size(), G_gen_cdata.data(), G_gen_cdata.size(), G_ga.think, G_ga.tools != 0, G_ga.max_new)) {
+            snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::error());
+            return;
+        }
+    } else if (G_wasm_loaded) { // 本请求不用自定义采样: 卸载上一个请求的实例
+        WasmSampler::unload();
+        G_wasm_loaded = false;
+    }
     G_pos = Cache::cache_begin(G_gen_toks.data(), (int)G_gen_toks.size(), G_gen_ncp, G_gen_cpos.data(), G_gen_chash.data(), G_gen_ckey.data()); // 命中的前缀直接从盘加载
     mimo_prefill(G_gen_toks.data() + G_pos, (int)G_gen_toks.size() - G_pos, G_gen_lg.data());
     Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
     G_mm_n = 0; // 媒体注入只发生在 prefill; python 的缓冲之后可能失效, 立即清
     G_gen_out.clear();
-    int phase = G_ga.think; // 思考/工具状态机: 0 正文, 1 思考前, 2 思考中, 3 调用块内, 4 刚出 </tool_call>; 将来加回退时, 使 phase 变化的 token 不可回退
+    // 回退模式: sample 返回 -n 表示撤回最近 n 个 token; G_gen_out 是当前全部 token (含还可能被回退的), 只有前 committed 个 (已确认) 进队列给 python;
+    // 确认条件: 之后已有超过 bw_max 个 token, 或其后 (含自身) 有使状态 (phase) 变化的 token, 或生成结束; 输出 KV 也只写已确认的部分. 非回退模式每个 token 立即确认
+    bool back = wasm && (UserAction::G_chan[0].flags.load() & UserAction::F_BACK);
+    int bw_max = back ? UserAction::G_chan[0].bw_max : 0, ring = bw_max + 1; // backward_max_steps (python 已检查 1 ~ 100) / logits 环的项数
+    int base = G_pos, committed = 0; // base: 第一个输出 token 的位置
+    auto publish = [&](int upto) { // 确认到 upto 个 token, 新确认的入队
+        if (upto <= committed) return;
+        {
+            std::lock_guard<std::mutex> lk(G_gq_mu);
+            for (int j = committed; j < upto; j++) G_gq.push_back(G_gen_out[j]);
+        }
+        committed = upto;
+        G_gq_cv.notify_all();
+    };
+    if (back) {
+        if (G_bw_lg.size() < (size_t)ring * VOCAB) G_bw_lg.resize((size_t)ring * VOCAB);
+        memcpy(G_bw_lg.data() + (size_t)(G_pos % ring) * VOCAB, G_gen_lg.data(), (size_t)VOCAB * 4);
+    }
+    int phase = G_ga.think; // 思考/工具状态机: 0 正文, 1 思考前, 2 思考中, 3 调用块内, 4 刚出 </tool_call>; 使 phase 变化的 token 不可回退
     while ((int)G_gen_out.size() < G_ga.max_new && !G_gen_cancel.load()) {
         int spec[4], ns = 0, allow_text = 1; // 当前位置的可采样集合 (状态机): 边界结构是硬保证 (块内 XML 是普通文本, 解析端 best-effort)
         if (phase == 1) { spec[ns++] = TOK_THINK; allow_text = 0; } // 思考模式第一个 token 固定 <think> (与模板历史轮次的还原逐 token 对应)
@@ -1058,21 +1107,50 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次); 每次�
             spec[ns++] = EOS2;
             if (G_ga.tools) spec[ns++] = TOK_TC; // 正文里随时可发起调用 (模板里正文与第一个调用之间没有分隔)
         }
-        int t = mimo_sample_spec(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), spec, ns, allow_text);
+        int t;
+        if (!wasm) t = mimo_sample_spec(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), spec, ns, allow_text);
+        else { // 自定义采样 (f32 logits 交给 wasm 的 sample)
+            int tok = -1;
+            bool ok = WasmSampler::sample(G_gen_lg.data(), tok); // 先算完再传参 (实参求值顺序不定, 不能嵌在调用里)
+            if (ok && tok < 0) { // 回退: 撤回最近 -tok 个 token (KV 按位置覆盖, 只需退回位置, SWA 环形槽同理), 换回该位置的 logits 立即再采样一次
+                long long bw = -(long long)tok;
+                int avail = (int)G_gen_out.size() - committed;
+                if (!back || bw > bw_max || bw > avail) {
+                    if (!back) snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回了负数 %d (回退), 但本请求没有开启 sample_options.enable_backward", tok);
+                    else if (bw > bw_max) snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回 %d: 回退 %lld 个超过 backward_max_steps (%d)", tok, bw, bw_max);
+                    else snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回 %d: 回退 %lld 个超过当前可回退的 %d 个 (已生成 %d, 已确认 %d)", tok, bw, avail, (int)G_gen_out.size(), committed);
+                    break;
+                }
+                G_gen_out.resize(G_gen_out.size() - bw);
+                G_pos -= (int)bw;
+                memcpy(G_gen_lg.data(), G_bw_lg.data() + (size_t)(G_pos % ring) * VOCAB, (size_t)VOCAB * 4);
+                if (WasmSampler::pending_error()) { // 本次调用的输出超额被截断, 到此以出错结束
+                    snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::pending_error());
+                    break;
+                }
+                continue;
+            }
+            t = wasm_check(ok, tok, spec, ns, allow_text);
+            if (t < 0) break; // 出错: 原因已在 G_gen_err, 本请求到此结束 (已输出的 token 保留, 缓存照常收尾)
+        }
+        int phase0 = phase;
         if (phase == 1) phase = 2;
         else if (phase == 2 && t == TOK_THINK_END) phase = 0;
         else if (phase == 3 && t == TOK_TCE) phase = 4;
         else if (t == TOK_TC) phase = 3; // 正文 (tools 时) / 刚出 </tool_call> 两种状态可进调用块
         G_gen_out.push_back(t);
-        {
-            std::lock_guard<std::mutex> lk(G_gq_mu);
-            G_gq.push_back(t);
+        int k = (int)G_gen_out.size();
+        publish(!back || phase != phase0 ? k : k - bw_max); // 使状态变化的 token 不能回退: 它及之前的全部确认
+        if (wasm && WasmSampler::pending_error()) { // 本 token 的输出超额被截断: token 已照常入队, 到此以出错结束
+            snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::pending_error());
+            break;
         }
-        G_gq_cv.notify_all();
         if (t == EOS0 || t == EOS1 || t == EOS2) break; // 结束 token (只在 phase 0 可采样)
         mimo_step(t, G_gen_lg.data());
-        Cache::cache_out_flush(G_pos, false); // 输出 KV 定期后台追加 (将来有回退时这里只能传已确认的位置, 见 cache.h 文件头)
+        if (back) memcpy(G_bw_lg.data() + (size_t)(G_pos % ring) * VOCAB, G_gen_lg.data(), (size_t)VOCAB * 4);
+        Cache::cache_out_flush(std::min(G_pos, base + committed), false); // 输出 KV 定期后台追加 (回退模式只写已确认的位置, 见 cache.h 文件头)
     }
+    publish((int)G_gen_out.size()); // 生成结束 (含出错 / 取消): 剩下的全部确认
     Cache::cache_finish(G_gen_out.data(), (int)G_gen_out.size(), G_pos); // 写输出缓存点并等全部写完, 之后才报结束
     if (Npu::G_npu_on) Npu::workers_run(false); // 请求结束: NPU worker 停靠, 空闲不烧 CPU
 }
@@ -1096,17 +1174,20 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
 extern "C" {
 
 void mimo_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int tools, int max_new,
-                   const int* mm_pos, const float* mm_embd, int mm_n, int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key) {
+                   const int* mm_pos, const float* mm_embd, int mm_n, int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key,
+                   const uint8_t* wasm, int n_wasm, const uint8_t* cdata, uint64_t n_cdata) {
     // think: 0 正文模式 (不思考 / 正文续写), 1 思考模式从头 (先出 <think>), 2 思考中续写; 结束 token / 思考规则和采样都在 C++ 里
     // tools: 允许函数调用 (思考结束后可采样 <tool_call>, 之后按状态机约束边界 token)
     // mm_pos/mm_embd: 媒体占位 token 的绝对位置 (升序) 与 f32 embedding 行 (mm_n, D), prefill 时覆盖 embed 查表结果;
     // 两个缓冲不拷贝 (可能很大), 调用方 (mimo.py generate) 必须持有到生成结束; 不用传 0/空
     // n_cp 等是前缀缓存点 plan (mimo.py cache_plan), 不用缓存传 0/空
+    // wasm: 自定义采样模块 (n_wasm 字节, 0 表示用内置采样, 此时采样参数和 seed 不起作用), cdata: 交给 sampler_init 的 custom_data; 加载或采样失败时结束生成, 原因见 mimo_gen_error
     {
         std::unique_lock<std::mutex> lk(G_gq_mu);
         G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
         G_rng = seed;
         G_gen_cancel.store(0);
+        if (UserAction::closed(0)) G_gen_cancel.store(1); // 用户交互的请求在绑定之后、这里之前已取消
         G_itemp = temperature > 0 ? 1.0f / temperature : 0.0f;
         G_gen_toks.assign(toks, toks + n);
         G_mm_pos = mm_pos;
@@ -1119,6 +1200,9 @@ void mimo_generate(const int* toks, int n, float temperature, int top_k, float t
             G_gen_chash.assign(cp_hash, cp_hash + (size_t)n_cp * 32);
             G_gen_ckey.assign(cp_key, cp_key + (size_t)n_cp * 32);
         }
+        G_gen_err[0] = 0;
+        G_gen_wasm.assign(wasm, wasm + (n_wasm > 0 ? n_wasm : 0)); // python 的缓冲只在本调用内有效, 这里拷贝
+        G_gen_cdata.assign(cdata, cdata + (n_wasm > 0 ? n_cdata : 0));
         G_gq.clear();
         G_gq_rd = 0;
         G_gen_done = false;
@@ -1136,7 +1220,33 @@ int mimo_next(int* buf, int cap) {
     return m; // 0 = 生成结束
 }
 
-void mimo_cancel() { G_gen_cancel.store(1); }
+void mimo_ua_close(int s) { // 用户交互的请求取消 (websocket / openai 连接关闭; 只对已绑定的通道): 阻塞中的 get_user_action / 睡眠抛异常, 正在执行的 wasm 被打断, 生成停止
+    if (!UserAction::close(s)) return;
+    G_gen_cancel.store(1);
+    WasmSampler::interrupt();
+}
+
+void mimo_cancel() {
+    G_gen_cancel.store(1);
+    mimo_ua_close(0); // 用户交互模式下生成可能阻塞在 get_user_action, 一起唤醒, 否则 python 排空队列时会一直等
+}
+
+// 用户交互通道 (实现见 wasm_sampler.h 的 UserAction), 给 python 的 user_action.py 用; s 是槽 (本引擎只有 0)
+void mimo_ua_bind(int s, uint32_t f, int bw_max) { UserAction::bind(s, f, bw_max); } // mimo_generate 之前
+void mimo_ua_unbind(int s) { UserAction::unbind(s); } // 生成完全结束之后
+void mimo_ua_conn(int s) { UserAction::G_chan[s].flags.fetch_or(UserAction::F_CONN); }
+uint32_t mimo_ua_wait(int s, uint32_t last) { return UserAction::wait(s, last); }
+uint32_t mimo_ua_req(int s, uint64_t* o) { return UserAction::req(s, o); }
+int mimo_ua_cas(int s, uint32_t a, uint32_t b) { return UserAction::cas(s, a, b); }
+void mimo_ua_done(int s, int64_t ret, uint64_t size) { UserAction::done(s, ret, size); }
+uint32_t mimo_ua_owait(int s, uint32_t last) { return UserAction::owait(s, last); } // 回退模式: 等新的自定义输出发布
+int64_t mimo_ua_out(int s, int idx, uint8_t* dst) { return UserAction::G_chan[s].ld.load() ? WasmSampler::out_get((uint32_t)idx, dst) : -1; } // 第 idx 次调用的自定义输出, 同 mimo_wasm_out (统一带槽参数); 本次的 wasm 还没加载时 -1
+
+const char* mimo_gen_error() { return G_gen_err; } // 生成结束 (mimo_next 返回 0) 之后: 非空表示出错 (自定义采样), 内容是原因
+
+int64_t mimo_wasm_out(int idx, uint8_t* dst) { // 自定义采样的输出: 第 idx 次调用 (0 是 sampler_init, i+1 是第 i 个 token), 返回字节数并拷到 dst (容量至少 4MB); 还没产生返回 -1
+    return WasmSampler::out_get((uint32_t)idx, dst);
+}
 
 void mimo_cache_init(const char* dir) { // mimo_init 之后调用; 模型标识 = 权重目录名 + shared 权重字节数 (换权重/量化需要换缓存目录)
     char tag[320];

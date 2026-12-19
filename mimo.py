@@ -27,9 +27,12 @@ _lib.mimo_dbg_route.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctyp
 _lib.mimo_pos.restype = ctypes.c_int
 _lib.mimo_ctx.restype = ctypes.c_int
 _lib.mimo_generate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
-                               ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+                               ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint64]
 _lib.mimo_next.restype = ctypes.c_int
 _lib.mimo_next.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_lib.mimo_gen_error.restype = ctypes.c_char_p
+_lib.mimo_wasm_out.argtypes = [ctypes.c_int, ctypes.c_void_p]
+_lib.mimo_wasm_out.restype = ctypes.c_int64
 _lib.mimo_cache_init.argtypes = [ctypes.c_char_p]
 
 def init(path=None, gpu=0, cache_dir=None):
@@ -132,13 +135,23 @@ def cache_stats(): # 生成结束之后: (命中 token, 输入写入 token, 输�
     _lib.mimo_cache_stats(out)
     return tuple(out)
 
-def generate(prompt_tokens, max_new_tokens, *, think, seed, tools=False, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0, mm_pos=None, mm_embd=None, cache=None):
+def wasm_out(idx, buf): # 自定义采样第 idx 次调用 (0 是 sampler_init, i+1 是第 i 个 token) 的输出 (bytes); buf: 至少 4MB 的 ctypes 缓冲; 该次调用的 token 已经从生成器拿到时一定可用
+    n = _lib.mimo_wasm_out(idx, buf)
+    return bytes(buf[:n]) if n >= 0 else None
+
+def gen_error(): # 生成结束之后: 自定义采样出错时返回原因字符串, 正常返回 None
+    e = _lib.mimo_gen_error()
+    return e.decode() if e else None
+
+def generate(prompt_tokens, max_new_tokens, *, think, seed, tools=False, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0, mm_pos=None, mm_embd=None, cache=None, wasm=None, wasm_data=None):
     # 生成器: 逐个返回新 token id; 每次调用都是全新对话 (C++ 内部重置, 命中的缓存前缀从盘加载)
     # 采样默认值是 MiMo 官方推荐 (temperature 1.0, top_p 0.95), 其余中性关闭
     # think: 0 正文模式 (不思考 / 正文续写), 1 思考模式从头 (第一个 token 固定 <think>), 2 思考中续写; 结束 token / 思考规则和采样都在 C++ 里
     # tools: 允许函数调用 (思考结束后可采样 <tool_call>, 边界 token 按状态机约束; 块内 XML 是普通文本, 解析在调用方)
     # mm_pos/mm_embd: 媒体占位 token 的绝对位置 (int32 升序) 与 f32 embedding (n, 6144), prefill 时覆盖 embed 查表; C++ 不拷贝, 本生成器持有引用到结束
     # cache: cache_plan 的返回值 (启用磁盘前缀缓存时), None 不用缓存
+    # wasm: 自定义采样模块 (wasm_sampler.compile 的结果), None 表示用内置采样 (有 wasm 时采样参数和 seed 都不起作用); wasm_data: 交给 sampler_init 的 custom_data (bytes)
+    # 自定义采样出错时生成提前结束, 生成器正常耗尽后用 gen_error() 查原因
     t0 = time.time()
     ids = np.asarray(prompt_tokens, dtype=np.int32)
     mm_n = 0 if mm_pos is None else len(mm_pos)
@@ -150,7 +163,8 @@ def generate(prompt_tokens, max_new_tokens, *, think, seed, tools=False, tempera
     cpos = np.asarray(pos, dtype=np.int32) if pos else None
     _lib.mimo_generate(ids.ctypes.data, len(ids), temperature, top_k, top_p, min_p, presence_penalty, seed, think, int(tools), max_new_tokens,
                        mm_pos.ctypes.data if mm_n else None, mm_embd.ctypes.data if mm_n else None, mm_n,
-                       len(pos), cpos.ctypes.data if cpos is not None else None, hs, ks)
+                       len(pos), cpos.ctypes.data if cpos is not None else None, hs, ks,
+                       wasm, len(wasm) if wasm else 0, wasm_data, len(wasm_data) if wasm_data else 0)
     buf = (ctypes.c_int * 256)()
     n, t1 = 0, None
     try:

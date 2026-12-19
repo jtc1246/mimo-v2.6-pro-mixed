@@ -17,8 +17,10 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 | `--gpu` | 0 | CUDA GPU 编号 (引擎与多模态塔同卡) |
 | `--ctx` | 引擎默认 (1048576) | 最大上下文 (prompt + 输出), 即 MIMO_CTX |
 | `--model-name` | mimo-v2.6-pro | 对外模型名; 请求里的 model 不校验 |
-| `--cache-dir` | 不启用 | 缓存目录: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/) + 磁盘前缀缓存 (见第 5 节) |
+| `--cache-dir` | 不启用 | 缓存目录: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/) + 磁盘前缀缓存 (见第 5 节) + 自定义采样编译缓存 (wasm/) |
 | `--no-multimodal` | 关 | 整体关闭多模态 (图片/视频/音频三个一起): 塔权重不加载, 请求带媒体直接 400 |
+| `--sampler-rootfs` | 不启用 | 自定义采样的编译镜像 (tar, 与 glm/qwen 通用), 与 `--cache-dir` 一起指定后才能用 `sampler_cpp`, 见 [custom_sampler.md](custom_sampler.md) |
+| `--wasm-tmp-dir` | /dev/shm | 自定义采样编译的临时目录 (每次编译解压一份镜像约 360MB, 用完删除) |
 
 推理引擎是单序列全局状态, 请求用全局锁串行, 并发请求在 python 排队 (流式请求先回响应头, 排队不会超时)。生成是 glm/qwen 那样的队列结构 (单序列版): `mimo_generate` 启动 C++ 后台线程 (prefill + decode + 采样), token 写进队列, python 只用 `mimo_next` 阻塞批量取 (**每 token 没有 python 调用**); 客户端断开时 `mimo_cancel` 取消, prefill 的 chunk 之间和 decode 的每个 token 处都检查。
 
@@ -26,9 +28,9 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 
 ## 2. 请求字段
 
-支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或分段列表: text / image_url / video_url / input_audio), `tools` (函数调用, 见下), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking` (也接受放在 `chat_template_kwargs` 里; `reasoning_effort` 只接受 none / minimal 表示关闭思考, 其它值 400 — 本模型没有 effort)。其余字段忽略。
+支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或分段列表: text / image_url / video_url / input_audio), `tools` (函数调用, 见下), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking` (也接受放在 `chat_template_kwargs` 里; `reasoning_effort` 只接受 none / minimal 表示关闭思考, 其它值 400 — 本模型没有 effort), 自定义采样 (`sampler_cpp` / `sampler_data` / `sample_options` 的用户交互与回退, 见 [custom_sampler.md](custom_sampler.md))。其余字段忽略。
 
-**不支持** (带了直接 400): 自定义采样 (`sampler_cpp` / `sample_options`)、媒体分段上的 `fps` / `media_resolution` 字段 (见第 3 节)。
+**不支持** (带了直接 400): 媒体分段上的 `fps` / `media_resolution` 字段 (见第 3 节)。
 
 ### 函数调用 (tools)
 
@@ -94,8 +96,8 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 - **SWA 层** (60 层, 16384 槽环形, 窗口 128): 从位置 pos 继续需要 [pos-128, pos) 的窗口行, 窗口块 = 该点的完整窗口 min(pos, 128) 行 (跨段自包含, ≤20.9MB ≈ 768 token 的子段字节)。**按 qwen 的 state 稀疏规则保存 (阈值 1024/256, qwen 是 2048/512, 其余相同)**: 所在 1024 块 (按 pos-1) 内的第一个缓存点写 (首点恒写); prompt 最后一个点和输出点另外在距上一个有窗口的点 ≥256 时也写; 已有效存在的点不重写也不补 (metadata 的 swa_rows, 0 = 没写)。**命中 = 链有效前缀内从后往前第一个自身有窗口块的点** (KV 每点都有, 无窗口的点不能作继续点), 之后的 KV 段重算重写 (回退 <1024+256 token); 窗口块只加载命中终点那一个。拷出安全性由环形容量保证: 16384−128 的余量 ≥ 点在 chunk 对结束后拷出的最大滞后 8191, prefill 照常跑满 chunk, 不需要在缓存点处截断; 输出点在结束时拷, 末尾 128 行永远是最新写入
 - **一致性**: KV 盘上按量化字节原样往返 (加载回的字节与写入时逐位相同); 首次请求开不开缓存输出逐 token 一致 (写盘不改计算); 命中路径自身确定 (同请求两次命中逐 token 一致, tests/test_prefix_cache.py)。**命中后的重算段与首次计算有量化噪声级差异** (重算的 chunk 偏移与首次不同, mma f16 累加顺序变化, ULP 级; 多轮命中输出点时的逐 token KV vs 批量 prefill 同类), 贪心可偶发分叉 — 已知噪声, 非 bug (qwen 的 state 缓存量化本身也是有损的, 同一量级的接受标准)
 - **usage**: `prompt_tokens_details` = {cached_tokens (命中), uncached_tokens, cache_written_tokens (输入新写入)}, `completion_tokens_details` = {cache_written_tokens (输出点写入)}
-- **回退兼容**: 输出点 key 在结束时用最终 token 序列一次算出 (不依赖生成过程), 输出 KV 追加以"已确认位置"为参数 — 将来加自定义采样的 enable_backward 时只需把该参数换成已确认位置
+- **回退 (自定义采样的 enable_backward)**: 输出点 key 在结束时用最终 token 序列一次算出 (不依赖生成过程), 输出 KV 追加以"已确认位置"为参数 (`cache_out_flush(min(G_pos, base + committed))`, 已确认的不会再被回退); SWA 窗口块只在结束时拷 (此时全部确认), 回退不会污染磁盘缓存
 
 ## 6. 测试
 
-tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染, 含 tools 块/历史调用/tool 结果), `test_tools.py` (函数调用单元: 三层重建/best-effort 解析/请求校验/Decoder 分流/缓存段合并), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_prefix_cache.py` (磁盘前缀缓存端到端: 媒体 plan + 写入/命中/短消息 SWA 窗口拼接/大段/长输出, 直接加载引擎), `test_sample.py` (host 统计快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_sample_gpu.py` (GPU 统计快路径 vs 全量, 需要引擎), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存)。
+tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染, 含 tools 块/历史调用/tool 结果), `test_tools.py` (函数调用单元: 三层重建/best-effort 解析/请求校验/Decoder 分流/缓存段合并), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_prefix_cache.py` (磁盘前缀缓存端到端: 媒体 plan + 写入/命中/短消息 SWA 窗口拼接/大段/长输出, 直接加载引擎), `test_sample.py` (host 统计快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_sample_gpu.py` (GPU 统计快路径 vs 全量, 需要引擎), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存), 自定义采样四件套 `test_wasm_sampler.py` / `test_wasm_output.py` / `test_user_action.py` / `test_backward.py` (见 [custom_sampler.md](custom_sampler.md) 测试节, 需要服务带 `--sampler-rootfs`)。

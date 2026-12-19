@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 # OpenAI 兼容 chat completions 服务: 支持 system / 多轮、temperature、seed、enable_thinking、续写 (最后一条是 assistant)、函数调用 (tools)、
-# 多模态输入 (图片 image_url / 视频 video_url / 音频 input_audio, 只支持 base64 data URL, 只能在 user 消息里; --no-multimodal 整体关闭), 其余参数忽略
-# 缓存目录放 输出 token 缓存 + 媒体转换缓存 + 磁盘前缀缓存 (KV 落盘, src/cache.h), 目录规则与 glm/qwen 相同; 不支持: 自定义采样
+# 多模态输入 (图片 image_url / 视频 video_url / 音频 input_audio, 只支持 base64 data URL, 只能在 user 消息里; --no-multimodal 整体关闭)、
+# 自定义采样 (sampler_cpp wasm + sample_options 的用户交互 / 回退, 见 docs/custom_sampler.md), 其余参数忽略
+# 缓存目录放 输出 token 缓存 + 媒体转换缓存 + 磁盘前缀缓存 (KV 落盘, src/cache.h), 目录规则与 glm/qwen 相同
 # 推理引擎是单序列全局状态 (NPU+CUDA 混合), 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错
 # 分词全部用自己的 mimo_tok: 控制 token 只按 id 插入, 正文只按文本分词 (不可能产生控制 token)
-import os, re, sys, json, time, uuid, base64, codecs, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
+import os, re, sys, json, time, uuid, base64, codecs, ctypes, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import numpy as np
 import mimo
 import mimo_tok
+import wasm_sampler
+import user_action
 
 SAMPLING = dict(temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0) # MiMo 官方推荐 (generation_config / README), 客户端只能覆盖 temperature
+BW_MAX_LIMIT = 100 # backward_max_steps 的上限
 MM_PADS = (151655, 151656, 151669) # <|image_pad|> <|video_pad|> <|audio_pad|> (媒体块内的占位 token)
 TOK_VER = "jtc.mimo2.v2_6.v1_0" # 函数调用 raw_token_ids 的 tokenizer 版本标识 (版本一致才能直接用回传的 token 重建)
 TPL_VER = "jtc.raw_xml.mimo_v26.v1_0" # raw_output 的模板层协议标识: <tool_call> 块内原文单字符串 (紧凑格式, 参数值 verbatim 无换行摘除)
@@ -429,8 +433,6 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise BadRequest("messages 不能为空")
-    if body.get("sampler_cpp") is not None or body.get("sample_options") is not None:
-        raise BadRequest("本服务不支持自定义采样 (sampler_cpp / sample_options)")
     tools = body.get("tools") # tools 的存在与否是函数调用的唯一开关 (tool_choice 等其它控制字段一律忽略); 不带 tools 时历史调用照常渲染但采样不到 <tool_call>
     if tools is not None and (not isinstance(tools, list) or not tools or any(not isinstance(t, dict) for t in tools)):
         raise BadRequest("tools 必须是非空的对象列表")
@@ -457,6 +459,40 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     seed = body.get("seed")
     if seed is not None and not isinstance(seed, int):
         raise BadRequest("seed 必须是整数")
+    wasm, wasm_data = None, None
+    sopt = body.get("sample_options") # 自定义采样的选项; enable_user_action: 允许 sample 里调用 get_user_action (经 websocket 让客户端参与, 见 user_action.py)
+    if sopt is not None and not isinstance(sopt, dict):
+        raise BadRequest("sample_options 必须是对象")
+    ua, back = (sopt or {}).get("enable_user_action", False), (sopt or {}).get("enable_backward", False) # enable_backward: sample 返回 -n 表示回退 n 个 (openai 只发已确认的 token, 自定义输出改经 websocket 发)
+    for k, v in (("enable_user_action", ua), ("enable_backward", back)):
+        if not isinstance(v, bool):
+            raise BadRequest(f"sample_options.{k} 必须是 true / false")
+        if v and body.get("sampler_cpp") is None:
+            raise BadRequest(f"sample_options.{k} 只能和 sampler_cpp 一起用")
+    bw_max = (sopt or {}).get("backward_max_steps") # 回退模式必填: 最多回退的 token 数 [1, BW_MAX_LIMIT], 也是确认的滞后量
+    if back and (bw_max is None or isinstance(bw_max, bool) or not isinstance(bw_max, int) or not 1 <= bw_max <= BW_MAX_LIMIT):
+        raise BadRequest(f"开了 sample_options.enable_backward 时必须给 sample_options.backward_max_steps (整数, 1 ~ {BW_MAX_LIMIT}), 当前 {bw_max!r}")
+    if not back and bw_max is not None:
+        raise BadRequest("sample_options.backward_max_steps 只能和 enable_backward 一起用")
+    if body.get("sampler_cpp") is not None: # 自定义采样: C++ 源码 (接口见 wasm_sampler/prelude.h), 服务端编译成 wasm (有缓存), 代替内置采样; sampler_data: 交给 sampler_init 的二进制 (base64)
+        sd = body.get("sampler_data")
+        if sd is not None:
+            if not isinstance(sd, str):
+                raise BadRequest("sampler_data 必须是 base64 字符串")
+            try:
+                wasm_data = base64.b64decode(sd, validate=True)
+            except ValueError as e:
+                raise BadRequest(f"sampler_data 的 base64 不合法: {e}")
+            if len(wasm_data) > wasm_sampler.MAX_DATA:
+                raise BadRequest(f"sampler_data 解码后 {len(wasm_data)} 字节, 超过上限 {wasm_sampler.MAX_DATA}")
+        t0 = time.time()
+        try:
+            wasm = wasm_sampler.compile(body["sampler_cpp"], ua)
+        except wasm_sampler.CompileError as e:
+            raise BadRequest(f"自定义采样编译失败: {e}")
+        log(f"ℹ️ 自定义采样模块 {len(wasm)} 字节, 编译 (或读缓存) {time.time() - t0:.2f}s, sampler_data {len(wasm_data) if wasm_data else 0} 字节")
+    elif body.get("sampler_data") is not None:
+        raise BadRequest("sampler_data 只能和 sampler_cpp 一起用")
     so = body.get("stream_options")
     think = 2 if cont == "reasoning" else (1 if cont is None and enable_thinking else 0) # C++ 的思考状态机初值
     mm_pos, mm_embd = None, None
@@ -467,6 +503,7 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     return {"ids": ids, "thinking": enable_thinking, "think": think, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
             "mm_pos": mm_pos, "mm_embd": mm_embd, "n_media": len(mm_out["embd"]), "cache": cache,
             "tools": tools is not None, "tool_props": tool_props(tools),
+            "wasm": wasm, "wasm_data": wasm_data, "user_action": ua, "backward": back, "bw_max": bw_max or 0, "wout": wasm is not None and not back,
             "sampling": sp, "seed": seed, "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
@@ -478,15 +515,31 @@ def make_usage(p, n_out): # OpenAI 格式的 usage (生成结束后调用); cach
             "completion_tokens_details": {"cache_written_tokens": w_out}}
 
 
-def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
+def generate_tokens(p): # 生成器, 逐个返回 (token id, 自定义采样输出 bytes 或 None); 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
     if len(p["ids"]) >= mimo.ctx():
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {mimo.ctx()}")
+    n = 0
+    wbuf = ctypes.create_string_buffer(4 << 20) if p["wout"] else None # 自定义输出的取数缓冲 (单次 <= 4MB)
+    ua = p.get("ua")
+    if ua is not None: # 用户交互 / 回退: 生成期间绑定引擎的通道 (锁内, 生成完全结束后才解绑)
+        ua.bind(0)
     g = mimo.generate(p["ids"], mimo.ctx() - len(p["ids"]), think=p["think"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)),
-                      tools=p["tools"], mm_pos=p["mm_pos"], mm_embd=p["mm_embd"], cache=p["cache"], **p["sampling"])
+                      tools=p["tools"], mm_pos=p["mm_pos"], mm_embd=p["mm_embd"], cache=p["cache"], wasm=p["wasm"], wasm_data=p["wasm_data"], **p["sampling"])
     try:
-        yield from g
+        for tok in g:
+            n += 1
+            if p["wout"] and n == 1:
+                p["wasm_init_out"] = mimo.wasm_out(0, wbuf) # sampler_init 的输出 (第一个 token 已出, 一定可用)
+            yield tok, mimo.wasm_out(n, wbuf) if p["wout"] else None # 第 i 个 token 是第 i+1 次调用
     finally:
         g.close() # 取消并排空, 返回时生成已完全结束
+        if ua is not None:
+            ua.unbind()
+    if ua is not None and ua.reason: # websocket / openai 连接关闭导致的取消
+        raise BadRequest(f"{ua.reason} (已生成 {n} 个 token)")
+    err = mimo.gen_error() # 自定义采样出错时生成提前结束: 非流式 400, 流式在已发出的 token 后发 error 事件
+    if err is not None:
+        raise BadRequest(f"自定义采样出错 (已生成 {n} 个 token): {err}")
 
 
 class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇到 </think> 切换到正文; 文本原样, 不去掉任何字符
@@ -533,16 +586,18 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
 
 class Handler(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True # 流式每 token 一个小包; 预防远程访问时 Nagle 与延迟 ACK 互锁
+    hdr_sent = False # 非流式的用户交互请求一开始就回了响应头 (要带 sampler-ws-url), 之后 send_json 只写正文
 
     def log_message(self, fmt, *args):
         pass
 
     def send_json(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
+        if not self.hdr_sent: # 已经回过响应头时 (状态码已是 200) 只写正文
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
         self.wfile.write(data)
 
     def send_error_json(self, code, msg):
@@ -554,6 +609,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.rstrip("/") == "/health":
             self.send_json(200, {"status": "ok"})
+            return
+        if self.path.startswith("/sampler_ws/") and user_action.ws_handle(self, self.path[len("/sampler_ws/"):]): # 用户交互的 websocket, 连接期间一直在这里
             return
         self.send_error_json(404, f"未知路径 {self.path}")
 
@@ -579,30 +636,45 @@ class Handler(BaseHTTPRequestHandler):
             ahead = G_waiting - 1
         if ahead > 0:
             log(f"⏳ {rid[-8:]} 排队等待, 前面 {ahead} 个请求")
-        if stream: # 先回响应头, 客户端排队期间也不会超时报错
+        ua = None
+        if p["user_action"] or p["backward"]: # 用户交互 / 回退: 响应头一开始就带 websocket 地址 (非流式也提前回头, 之后出错也只能是 200 + error 正文)
+            ua = p["ua"] = user_action.Session(self.headers.get("Host") or "%s:%d" % self.connection.getsockname()[:2], p["user_action"], p["backward"], p["bw_max"])
+        if stream or ua: # 先回响应头, 客户端排队期间也不会超时报错
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8" if stream else "application/json; charset=utf-8")
+            if stream:
+                self.send_header("Cache-Control", "no-cache")
+            if ua:
+                self.send_header("sampler-ws-url", ua.url)
             self.end_headers()
+            self.hdr_sent = not stream
+            if ua:
+                ua.watch(self.connection)
         try:
             with G_lock:
-                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}{', tools' if p['tools'] else ''}{', 续写 ' + p['cont'] if p['cont'] else ''}{f', 媒体 {p['n_media']} 个 ({len(p['mm_pos'])} 占位)' if p['n_media'] else ''}, {p['sampling']}, seed={p['seed']}")
+                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}{', tools' if p['tools'] else ''}{', 续写 ' + p['cont'] if p['cont'] else ''}{f', 媒体 {p['n_media']} 个 ({len(p['mm_pos'])} 占位)' if p['n_media'] else ''}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
                 if stream:
                     self.handle_stream(p, rid)
                 else:
                     self.handle_normal(p, rid)
         except BadRequest as e:
-            if stream:
+            if ua and ua.reason: # 用户交互已取消: 两个连接都已被关闭, 不再写回
+                log(f"⚠️ {rid[-8:]} {e}")
+            elif stream:
                 self.write_sse({"error": {"message": str(e), "type": "invalid_request_error"}})
             else:
                 self.send_error_json(400, str(e))
         except (BrokenPipeError, ConnectionResetError):
             log(f"⚠️ {rid[-8:]} 客户端断开, 停止生成")
+            if ua: # 用户交互: openai 连接发送失败也是取消, 关闭 websocket
+                ua.cancel("openai 连接发送失败, 请求取消")
         except Exception as e:
             log(f"❌ {rid[-8:]} 推理失败: {e!r}")
-            if not stream:
+            if not stream and not (ua and ua.reason): # 用户交互已取消时连接已被关闭, 不再写回
                 self.send_error_json(500, f"推理失败: {e}")
         finally:
+            if ua:
+                ua.end()
             with G_queue_lock:
                 G_waiting -= 1
 
@@ -612,11 +684,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_normal(self, p, rid):
         dec = Decoder(p["thinking"])
-        n_out, last = 0, None
-        for tok in generate_tokens(p):
+        n_out, last, souts = 0, None, []
+        for tok, sout in generate_tokens(p):
             n_out += 1
             last = tok
             dec.push(tok)
+            if p["wout"]:
+                souts.append(base64.b64encode(sout or b"").decode())
         dec.finish()
         save_output(dec, p)
         calls = parse_tool_calls(dec.tool_toks, p["tool_props"]) if dec.tool_toks else []
@@ -625,11 +699,15 @@ class Handler(BaseHTTPRequestHandler):
             msg["reasoning_content"] = dec.reasoning
         if calls:
             msg["tool_calls"] = calls
-        self.send_json(200, {
+        out = {
             "id": rid, "object": "chat.completion", "created": int(time.time()), "model": G_args.model_name,
             "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if calls else ("stop" if last in mimo.EOS_IDS else "length")}],
             "usage": make_usage(p, n_out),
-        })
+        }
+        if p["wout"]: # 自定义采样的输出: init 一条 + 每 token 一条 (base64, 没写就是空串)
+            out["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()
+            out["sampler_outputs"] = souts
+        self.send_json(200, out)
 
     def handle_stream(self, p, rid):
         base = {"id": rid, "object": "chat.completion.chunk", "created": int(time.time()), "model": G_args.model_name}
@@ -638,11 +716,16 @@ class Handler(BaseHTTPRequestHandler):
         last, n_out = None, 0
         gen = generate_tokens(p)
         try:
-            for tok in gen: # 每个输出 token (含停止 token) 发一次, 没有新增文本时发空串
+            for tok, sout in gen: # 每个输出 token (含停止 token) 发一次, 没有新增文本时发空串
                 last = tok
                 n_out += 1
                 field, new = dec.push(tok)
-                self.write_sse({**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]})
+                chunk = {**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]}
+                if p["wout"]: # 自定义采样的输出 (base64, 没写就是空串); init 的输出挂在第一个 token 上 (不人造多余的消息)
+                    chunk["sampler_output"] = base64.b64encode(sout or b"").decode()
+                    if n_out == 1:
+                        chunk["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()
+                self.write_sse(chunk)
         finally:
             gen.close() # 客户端断开时也会走到这里, 结束生成并释放锁
             field, rest = dec.finish()
@@ -673,6 +756,8 @@ def main():
     p.add_argument("--model-name", default="mimo-v2.6-pro", help="对外返回的模型名; 请求里的 model 不校验")
     p.add_argument("--cache-dir", default=None, help="缓存目录, 不指定则不启用: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/) + 磁盘前缀缓存 (KV 落盘)")
     p.add_argument("--no-multimodal", action="store_true", help="整体关闭多模态 (图片/视频/音频): 塔权重不加载, 请求带媒体直接 400")
+    p.add_argument("--sampler-rootfs", default=None, help="自定义采样的编译镜像 (tar, 由 wasm_sampler.py build-rootfs 生成, 与 glm/qwen 的通用), 与 --cache-dir 一起指定后才能用请求的 sampler_cpp; 编译结果缓存在 <cache-dir>/wasm")
+    p.add_argument("--wasm-tmp-dir", default="/dev/shm", help="自定义采样编译用的临时目录, 每次编译在这里解压一份编译镜像 (约 360MB), 用完删除")
     G_args = p.parse_args()
     if G_args.tokenizer is None:
         G_args.tokenizer = os.path.join(G_args.hf_dir, "tokenizer.json")
@@ -683,8 +768,12 @@ def main():
         G_cache_dir = open_cache_dir(G_args.cache_dir)
         open_tokdb(G_cache_dir)
         log(f"ℹ️ 缓存目录 {G_cache_dir} (输出 token 缓存 + 媒体转换缓存 + 磁盘前缀缓存)")
+    wasm_sampler.init(G_args.sampler_rootfs, os.path.join(G_cache_dir, "wasm") if G_cache_dir else None, G_args.wasm_tmp_dir) # 编译缓存放在缓存目录里 (前缀缓存只认两位十六进制的子目录, 不受影响)
+    if G_args.sampler_rootfs:
+        log(f"ℹ️ 自定义采样: 编译镜像 {wasm_sampler.G_image}, 编译缓存 {wasm_sampler.G_dir}, 临时目录 {wasm_sampler.G_tmp}")
     mimo_tok.load(G_args.tokenizer)
     mimo.init(G_args.model_dir, G_args.gpu, cache_dir=G_cache_dir)
+    user_action.setup(mimo._lib, "mimo")
     if not G_args.no_multimodal: # 引擎之后加载 (引擎显存固定分配; 这里加载塔权重显存不够就让 torch 报错退出)
         import mimo_mm
         tmp = os.path.join(G_cache_dir, "tmp") if G_cache_dir else "/dev/shm/mimo_media_tmp" # 解码临时文件 (用完即删)
