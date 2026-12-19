@@ -26,7 +26,7 @@ _lib.mimo_dbg_kvrow.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctype
 _lib.mimo_dbg_route.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)]
 _lib.mimo_pos.restype = ctypes.c_int
 _lib.mimo_ctx.restype = ctypes.c_int
-_lib.mimo_generate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+_lib.mimo_generate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
                                ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
 _lib.mimo_next.restype = ctypes.c_int
 _lib.mimo_next.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -95,12 +95,14 @@ def route(m):  # 最近 token 层 m+1 的路由: (ids[8], w[8])
 def ctx():
     return _lib.mimo_ctx()
 
-def cache_plan(ids, medias=()):
+def cache_plan(ids, medias=(), skips=()):
     # 磁盘前缀缓存的缓存点: 每个 <|im_end|> 之前 (消息边界; 输出缓存点不含结束 token, 与下一轮 prompt 里的 <|im_end|> 位置正好对齐)
     # 第 i 段 = token [pos[i-1], pos[i]), hash[i] = sha256(段的序列化), key[i] = sha256(hash[0] || ... || hash[i]); 输出点的 key 由 C++ 接上输出 token 算
     # 序列化: token 按 int32 小端; 每个媒体块换成 int32 [-1, token 数] + 内容 sha256 (32 字节) — 占位 token 的 embedding 由媒体内容决定, 同样的 token 序列不同内容必须区分
     # medias: 按出现顺序 [(块起始位置, 块 token 数, 原始字节 sha256 hex)], 块 = 整个媒体块 (结构 + 时间戳 + 占位); 媒体没有自己的缓存点, 与所在的 user 消息同一段
-    pos = [j for j in range(len(ids)) if ids[j] == IM_END]
+    # skips: 不作为缓存点的 <|im_end|> 位置 (同一轮函数调用的多个 tool 结果块是一个缓存段, 中间的 <|im_end|> 不是点)
+    skips = set(skips)
+    pos = [j for j in range(len(ids)) if ids[j] == IM_END and j not in skips]
     prev = 0
     for a, k, _ in medias: # 媒体块必须升序不重叠、不跨缓存点 (块内不可能有 <|im_end|>, 这里只是防御校验)
         if a < prev or a + k > len(ids):
@@ -130,10 +132,11 @@ def cache_stats(): # 生成结束之后: (命中 token, 输入写入 token, 输�
     _lib.mimo_cache_stats(out)
     return tuple(out)
 
-def generate(prompt_tokens, max_new_tokens, *, think, seed, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0, mm_pos=None, mm_embd=None, cache=None):
+def generate(prompt_tokens, max_new_tokens, *, think, seed, tools=False, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0, mm_pos=None, mm_embd=None, cache=None):
     # 生成器: 逐个返回新 token id; 每次调用都是全新对话 (C++ 内部重置, 命中的缓存前缀从盘加载)
     # 采样默认值是 MiMo 官方推荐 (temperature 1.0, top_p 0.95), 其余中性关闭
     # think: 0 正文模式 (不思考 / 正文续写), 1 思考模式从头 (第一个 token 固定 <think>), 2 思考中续写; 结束 token / 思考规则和采样都在 C++ 里
+    # tools: 允许函数调用 (思考结束后可采样 <tool_call>, 边界 token 按状态机约束; 块内 XML 是普通文本, 解析在调用方)
     # mm_pos/mm_embd: 媒体占位 token 的绝对位置 (int32 升序) 与 f32 embedding (n, 6144), prefill 时覆盖 embed 查表; C++ 不拷贝, 本生成器持有引用到结束
     # cache: cache_plan 的返回值 (启用磁盘前缀缓存时), None 不用缓存
     t0 = time.time()
@@ -145,7 +148,7 @@ def generate(prompt_tokens, max_new_tokens, *, think, seed, temperature=1.0, top
         assert mm_embd.shape == (mm_n, D)
     pos, hs, ks = cache if cache is not None and cache[0] else ([], b"", b"")
     cpos = np.asarray(pos, dtype=np.int32) if pos else None
-    _lib.mimo_generate(ids.ctypes.data, len(ids), temperature, top_k, top_p, min_p, presence_penalty, seed, think, max_new_tokens,
+    _lib.mimo_generate(ids.ctypes.data, len(ids), temperature, top_k, top_p, min_p, presence_penalty, seed, think, int(tools), max_new_tokens,
                        mm_pos.ctypes.data if mm_n else None, mm_embd.ctypes.data if mm_n else None, mm_n,
                        len(pos), cpos.ctypes.data if cpos is not None else None, hs, ks)
     buf = (ctypes.c_int * 256)()

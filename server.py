@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-# OpenAI 兼容 chat completions 服务: 支持 system / 多轮、temperature、seed、enable_thinking、续写 (最后一条是 assistant)、
+# OpenAI 兼容 chat completions 服务: 支持 system / 多轮、temperature、seed、enable_thinking、续写 (最后一条是 assistant)、函数调用 (tools)、
 # 多模态输入 (图片 image_url / 视频 video_url / 音频 input_audio, 只支持 base64 data URL, 只能在 user 消息里; --no-multimodal 整体关闭), 其余参数忽略
-# 缓存目录放 输出 token 缓存 + 媒体转换缓存 + 磁盘前缀缓存 (KV 落盘, src/cache.h), 目录规则与 glm/qwen 相同; 不支持: 函数调用 (tools)、自定义采样
+# 缓存目录放 输出 token 缓存 + 媒体转换缓存 + 磁盘前缀缓存 (KV 落盘, src/cache.h), 目录规则与 glm/qwen 相同; 不支持: 自定义采样
 # 推理引擎是单序列全局状态 (NPU+CUDA 混合), 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错
 # 分词全部用自己的 mimo_tok: 控制 token 只按 id 插入, 正文只按文本分词 (不可能产生控制 token)
-import os, sys, json, time, uuid, base64, codecs, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
+import os, re, sys, json, time, uuid, base64, codecs, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import numpy as np
 import mimo
@@ -12,6 +12,10 @@ import mimo_tok
 
 SAMPLING = dict(temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0) # MiMo 官方推荐 (generation_config / README), 客户端只能覆盖 temperature
 MM_PADS = (151655, 151656, 151669) # <|image_pad|> <|video_pad|> <|audio_pad|> (媒体块内的占位 token)
+TOK_VER = "jtc.mimo2.v2_6.v1_0" # 函数调用 raw_token_ids 的 tokenizer 版本标识 (版本一致才能直接用回传的 token 重建)
+TPL_VER = "jtc.raw_xml.mimo_v26.v1_0" # raw_output 的模板层协议标识: <tool_call> 块内原文单字符串 (紧凑格式, 参数值 verbatim 无换行摘除)
+TPL_GLM = "jtc.one_name_then_paired_key_value_key_first.v1_0" # glm 的结构化协议 (纯 [函数名, 参数名, 参数值, ...]), 可无损渲染成本模板的 XML
+# qwen 的 jtc.raw_xml.qwen35.v1_0 不认: 语法相同但换行语义不同 (qwen 原文带排版换行且解析时摘除, 本模板 verbatim), 原文直接嵌入会把排版换行变进参数值; qwen 的调用回传会落到 name/arguments 层 (语义正确)
 
 G_args = None
 G_mm = None # mimo_mm 模块 (开多模态时加载), None 表示 --no-multimodal
@@ -128,12 +132,148 @@ def render_content(content, media_ok=False): # 返回片段列表: ("u", 字符�
     raise BadRequest("Unexpected content type.")
 
 
-def build_tokens(msgs, enable_thinking, cont=None, cont_out=None, mm_out=None): # 按官方 chat_template.jinja 的结构直接拼 token, 但 assistant 历史按 生成提示 + 模型原样生成的内容 还原 (模板本身也不 strip)
+def tool_fn(tool): # OpenAI 的 {"type": "function", "function": {...}} 或直接函数对象 -> 函数对象 (取 schema 用; 渲染时模板用整个对象, 不解包)
+    return tool["function"] if isinstance(tool.get("function"), dict) else tool
+
+
+def tools_block(tools): # 开头的 tools 系统块 (与官方模板逐字一致: 只有工具列表, 没有格式指令, <tools> 是纯文本); 工具 JSON 是整个对象按插入顺序 tojson
+    C = mimo_tok.CTL
+    return [C["<|im_start|>"], "system\nYou are provided with the following tools:\n\n<tools>" + "".join("\n" + json.dumps(t, ensure_ascii=False) for t in tools) + "\n</tools>", C["<|im_end|>"]]
+
+
+def tool_props(tools): # {函数名: {参数名: schema 类型}}, 生成侧参数值按它解析类型 (string / 未声明 -> 原样字符串, 其它 -> json.loads 失败则原样)
+    out = {}
+    for t in tools or []:
+        f = tool_fn(t)
+        params = f.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        if isinstance(f.get("name"), str):
+            out[f["name"]] = {k: v.get("type") if isinstance(v, dict) else None for k, v in (props if isinstance(props, dict) else {}).items()}
+    return out
+
+
+def ids_b64(ids): # token 序列 -> int24 小端 base64
+    return base64.b64encode(b"".join(t.to_bytes(3, "little") for t in ids)).decode()
+
+
+def b64_ids(s): # int24 小端 base64 -> token 列表, 不合法时 BadRequest
+    try:
+        b = base64.b64decode(s, validate=True)
+    except (ValueError, TypeError) as e:
+        raise BadRequest(f"raw_token_ids 的 base64 不合法: {e}")
+    if len(b) % 3:
+        raise BadRequest(f"raw_token_ids 解码后 {len(b)} 字节, 不是 3 的倍数 (int24 小端)")
+    return [int.from_bytes(b[i:i + 3], "little") for i in range(0, len(b), 3)]
+
+
+def xml_inner(name, pairs): # 函数名 + [k, v, k, v, ...] -> <tool_call> 块内的 XML 文本 (与官方模板一致: 紧凑无换行, 值 verbatim)
+    return f"<function={name}>" + "".join(f"<parameter={pairs[j]}>{pairs[j + 1]}</parameter>" for j in range(0, len(pairs), 2)) + "</function>"
+
+
+def tool_call_seq(tc): # 历史 assistant 的一个 tool_call -> seq 片段: raw_token_ids (tokenizer_match_version 匹配) > raw_output (template_level_protocol 匹配) > name/arguments; 文本都不查输出 token 缓存
+    # 紧凑格式调用间无分隔, 片段直接背靠背; 正文与第一个调用之间也没有分隔
+    C = mimo_tok.CTL
+    if isinstance(tc.get("raw_token_ids"), str) and tc.get("tokenizer_match_version") == TOK_VER:
+        return [("t", b64_ids(tc["raw_token_ids"]))] # 从 <tool_call> 到 </tool_call> 的完整原 token
+    raw, tpl = tc.get("raw_output"), tc.get("template_level_protocol")
+    if tpl == TPL_VER:
+        if not isinstance(raw, str):
+            raise BadRequest("raw_output (jtc.raw_xml.mimo_v26.v1_0) 必须是 <tool_call> 块内原文字符串")
+        return [C["<tool_call>"], raw, C["</tool_call>"]]
+    if isinstance(raw, list) and tpl == TPL_GLM:
+        if not raw or len(raw) % 2 == 0 or any(not isinstance(x, str) for x in raw):
+            raise BadRequest("raw_output (one_name_then_paired_key_value_key_first) 必须是奇数个 (≥1) 字符串的列表 [函数名, 参数名, 参数值, ...]")
+        return [C["<tool_call>"], xml_inner(raw[0], raw[1:]), C["</tool_call>"]]
+    f = tool_fn(tc)
+    name = f.get("name")
+    if not isinstance(name, str):
+        raise BadRequest("tool_calls 的 function 必须有字符串 name (或提供 raw_output / raw_token_ids)")
+    args = f.get("arguments")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError as e:
+            raise BadRequest(f"tool_calls 的 arguments 不是合法 JSON: {e}")
+    if not isinstance(args, (dict, type(None))):
+        raise BadRequest("tool_calls 的 arguments 必须是 JSON 对象 (或其字符串)")
+    pairs = []
+    for k, v in (args or {}).items():
+        pairs += [k, v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)] # 模板规则: string 原样, 其它 tojson
+    return [C["<tool_call>"], xml_inner(name, pairs), C["</tool_call>"]]
+
+
+def check_tool_flow(msgs): # 带 tool_calls 的 assistant 后面必须紧跟数量相等、顺序一致的 tool 结果 (双方都有 id 时按位置比对); 不跟在 tool_calls 后面的游离 tool 消息块维持原有的宽松渲染
+    for i, m in enumerate(msgs):
+        if m["role"] != "assistant" or not m.get("tool_calls"):
+            continue
+        if not isinstance(m["tool_calls"], list):
+            raise BadRequest("tool_calls 必须是列表")
+        if i == len(msgs) - 1:
+            raise BadRequest("最后一条消息是带 tool_calls 的 assistant: 函数调用不支持续写, 必须先回传全部调用结果")
+        j = i + 1
+        while j < len(msgs) and msgs[j]["role"] == "tool":
+            j += 1
+        n, want = j - (i + 1), m["tool_calls"]
+        if n != len(want):
+            raise BadRequest(f"第 {i + 1} 条消息 (assistant) 有 {len(want)} 个函数调用, 后面必须紧跟同样数量的 tool 结果 (收到 {n} 条)")
+        for k in range(n):
+            a, b = want[k].get("id"), msgs[i + 1 + k].get("tool_call_id")
+            if isinstance(a, str) and isinstance(b, str) and a != b:
+                raise BadRequest(f"第 {i + 2 + k} 条消息 (tool) 的 tool_call_id ({b}) 与调用顺序不符 (这个位置应是 {a})")
+
+
+def parse_xml_call(inner, props): # <tool_call> 块内文本 -> (函数名, 参数 dict, 解析错误或 None): 一次性 best-effort, 永不报错; 名字/值全部原文 (紧凑模板, 值 verbatim 不摘换行)
+    m = re.search(r"<function=([^>]*)>", inner)
+    if m is None:
+        return "__unparsed__", {}, "无法从 <tool_call> 块解析出 <function=函数名>, 原文在 raw_output 里"
+    name = m.group(1)
+    body = inner[m.end():]
+    end = body.rfind("</function>")
+    if end >= 0:
+        body = body[:end]
+    pr = props.get(name) or {}
+    args = {}
+    for pm in re.finditer(r"<parameter=([^>]*)>(.*?)</parameter>(?=\s*<parameter=|\s*$)", body, re.DOTALL): # 值的结束要求后面紧跟下一个参数或块尾 (带前瞻, 值里单独出现 </parameter> 不截断)
+        k, v = pm.group(1), pm.group(2)
+        if pr.get(k) not in (None, "string"): # 声明了非 string 类型才尝试解析, 失败保持字符串; 未声明的参数一律字符串
+            try:
+                v = json.loads(v)
+            except ValueError:
+                pass
+        args[k] = v # 重复参数名后者覆盖前者 (JSON 对象装不下重复)
+    return name, args, None
+
+
+def parse_tool_calls(toks, props): # 生成的函数调用段 (从第一个 <tool_call> 起的全部 token) -> OpenAI tool_calls; 边界由采样状态机保证, 块内文本 best-effort 解析, 永不报错
+    # 每个调用带 4 个自定义 key: raw_output (块内原文字符串) + template_level_protocol, raw_token_ids (<tool_call> 到 </tool_call> 的完整 token, int24 小端 base64) + tokenizer_match_version
+    C = mimo_tok.CTL
+    TC, TCE = C["<tool_call>"], C["</tool_call>"]
+    calls, span = [], None
+    for t in toks:
+        if span is None:
+            if t == TC:
+                span = [t]
+            continue
+        span.append(t)
+        if t == TCE: # 一个调用完整结束 (长度上限截断的未完成调用直接丢弃)
+            inner = b"".join(mimo_tok.token_bytes(x) for x in span[1:-1]).decode("utf-8", "replace")
+            name, args, err = parse_xml_call(inner, props)
+            call = {"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                    "raw_output": inner, "template_level_protocol": TPL_VER, "raw_token_ids": ids_b64(span), "tokenizer_match_version": TOK_VER}
+            if err is not None:
+                call["parse_error"] = err
+            calls.append(call)
+            span = None
+    return calls
+
+
+def build_tokens(msgs, enable_thinking, cont=None, cont_out=None, mm_out=None, tools=None, skip_out=None): # 按官方 chat_template.jinja 的结构直接拼 token, 但 assistant 历史按 生成提示 + 模型原样生成的内容 还原 (模板本身也不 strip)
     # 正文只用 mimo_tok.encode 按文本分词 (不可能产生控制 token), 控制 token 由这里按 id 插入; 每段正文先查输出 token 缓存, 查到就直接用生成时的 token 序列
     # cont: 续写 ("content" / "reasoning", build_prompt 算好): 结尾的 assistant 轮不闭合、不加生成提示, 模型从提交的内容往后继续
     # cont_out: 续写时传入 dict, 返回被续字段的文本 (text) 和它在 prompt 里的 token (ids), 结束后与生成部分拼接存回输出 token 缓存
     # mm_out: 传入 dict 时收集媒体注入信息: pos = 各占位 token 在 prompt 里的绝对位置 (升序), embd = 各媒体块的 embedding 列表 (与 pos 顺序对应),
     #         blocks = 各媒体块的 (起始位置, token 数, 内容 sha256 hex) (前缀缓存 cache_plan 用)
+    # tools: 函数调用的工具列表 (开头渲染独立 system 块); skip_out: 传入 list 时收集不作缓存点的 <|im_end|> 位置 (连续 tool 结果块的中间边界)
     if cont_out is None:
         cont_out = {}
     if mm_out is None:
@@ -141,12 +281,14 @@ def build_tokens(msgs, enable_thinking, cont=None, cont_out=None, mm_out=None): 
     mm_out.update(pos=[], embd=[], blocks=[])
     C = mimo_tok.CTL
     IM_S, IM_E, T, TE = C["<|im_start|>"], C["<|im_end|>"], C["<think>"], C["</think>"]
-    seq = [] # str: 结构文本, ("u", str): 正文, ("c", str): 续写段, ("m", 块 token, embd): 媒体块, int: 控制 token
+    seq = [] # str: 结构文本, ("u", str): 正文, ("c", str): 续写段, ("m", 块 token, embd): 媒体块, ("t", ids): 原 token 直拼段, ("e",): 跳过缓存点的 im_end, int: 控制 token
+    if tools:
+        seq += tools_block(tools) # tools 系统块固定在最前 (与官方模板一致), 用户自己的 system 消息照常是另一个块
     for i, m in enumerate(msgs):
         c = render_content(m["content"], media_ok=m["role"] == "user")
         if m["role"] in ("system", "user"):
             seq += [IM_S, m["role"] + "\n"] + c + [IM_E]
-        elif m["role"] == "assistant": # 模板: <|im_start|>assistant\n<think> + reasoning (非字符串按空串) + </think> + content + <|im_end|>
+        elif m["role"] == "assistant": # 模板: <|im_start|>assistant\n<think> + reasoning (非字符串按空串) + </think> + content + 函数调用 (若有) + <|im_end|>
             rc = m.get("reasoning_content")
             if cont is not None and i == len(msgs) - 1: # 续写: 本轮不闭合, 从提交的内容往后继续生成; 被续的字段合并成一个续写段 ("c")
                 if cont == "content":
@@ -156,9 +298,18 @@ def build_tokens(msgs, enable_thinking, cont=None, cont_out=None, mm_out=None): 
                     cont_out["text"] = rc
                     seq += [IM_S, "assistant\n", T, ("c", rc)]
             else:
-                seq += [IM_S, "assistant\n", T, ("u", rc if isinstance(rc, str) else ""), TE] + c + [IM_E]
+                seq += [IM_S, "assistant\n", T, ("u", rc if isinstance(rc, str) else ""), TE] + c
+                for tc in m.get("tool_calls") or []: # 调用紧跟正文 (之间无分隔), 按 tool_call_seq 的优先级重建
+                    seq += tool_call_seq(tc)
+                seq.append(IM_E)
+        elif m["role"] == "tool": # 每条一个块 (模板对非 assistant 角色的通用渲染); 结果文本按结构文本处理, 不查输出 token 缓存
+            seq += [IM_S, "tool\n"] + [x[1] for x in c]
+            if skip_out is not None and i + 1 < len(msgs) and msgs[i + 1]["role"] == "tool":
+                seq.append(("e",)) # 同一轮调用的多个结果是一个缓存段: 中间的 im_end 不作缓存点
+            else:
+                seq.append(IM_E)
         else:
-            raise BadRequest(f"不支持的消息 role: {m['role']!r} (支持 system / developer / user / assistant; 本服务不支持函数调用, 没有 tool 消息)")
+            raise BadRequest(f"不支持的消息 role: {m['role']!r} (支持 system / developer / user / assistant / tool)")
     if cont is None:
         seq += [IM_S, "assistant\n"] + ([] if enable_thinking else [T, TE]) # 生成提示 (与模板一致): 开 thinking 时 <think> 由模型自己生成 (采样状态机保证是第一个 token)
     ids, buf = [], []
@@ -175,6 +326,16 @@ def build_tokens(msgs, enable_thinking, cont=None, cont_out=None, mm_out=None): 
                 mm_out["embd"].append(x[2])
                 mm_out["blocks"].append((base, len(x[1]), x[3]))
                 ids += x[1]
+                continue
+            if x[0] == "t": # 函数调用的 raw_token_ids 段: 原样拼接, 不查输出 token 缓存
+                ids += mimo_tok.encode("".join(buf)) + x[1]
+                buf = []
+                continue
+            if x[0] == "e": # 跳过缓存点的 <|im_end|> (连续 tool 结果的中间边界): 位置记进 skip_out
+                ids += mimo_tok.encode("".join(buf))
+                buf = []
+                skip_out.append(len(ids))
+                ids.append(IM_E)
                 continue
             hit = tokdb_get(x[1])
             if x[0] == "c": # 续写段: 一定在开头切开单独分词 (与生成时的边界一致, 缓存里有就用生成时的 token), 记进 cont_out
@@ -196,15 +357,17 @@ def build_tokens(msgs, enable_thinking, cont=None, cont_out=None, mm_out=None): 
     return ids
 
 
-def convert_messages(messages): # OpenAI 格式 -> 模板格式; 函数调用不支持 (tool_calls / tool 消息直接报 400)
+def convert_messages(messages): # OpenAI 格式 -> 模板格式
     out = []
     for m in messages:
-        if m.get("tool_calls"):
-            raise BadRequest("本服务不支持函数调用 (消息里有 tool_calls)")
         role = "system" if m.get("role") == "developer" else m.get("role")
         msg = {"role": role, "content": m.get("content")}
         if isinstance(m.get("reasoning_content"), str):
             msg["reasoning_content"] = m["reasoning_content"]
+        if m.get("tool_calls"): # 空列表等同没有
+            msg["tool_calls"] = m["tool_calls"]
+        if "tool_call_id" in m:
+            msg["tool_call_id"] = m["tool_call_id"]
         out.append(msg)
     return out
 
@@ -266,11 +429,13 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise BadRequest("messages 不能为空")
-    if body.get("tools"):
-        raise BadRequest("本服务不支持函数调用 (tools)")
     if body.get("sampler_cpp") is not None or body.get("sample_options") is not None:
         raise BadRequest("本服务不支持自定义采样 (sampler_cpp / sample_options)")
+    tools = body.get("tools") # tools 的存在与否是函数调用的唯一开关 (tool_choice 等其它控制字段一律忽略); 不带 tools 时历史调用照常渲染但采样不到 <tool_call>
+    if tools is not None and (not isinstance(tools, list) or not tools or any(not isinstance(t, dict) for t in tools)):
+        raise BadRequest("tools 必须是非空的对象列表")
     msgs = convert_messages(messages)
+    check_tool_flow(msgs)
     enable_thinking = thinking_options(body)
     cont = None # 续写: 最后一条是 assistant 就一定是续写, 有 content (含空串) 从正文继续, 否则有 reasoning_content (含空串) 在思考内继续; 此时 enable_thinking 被忽略 (全貌由提交内容确定)
     if msgs[-1]["role"] == "assistant":
@@ -281,8 +446,8 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
         else:
             raise BadRequest("最后一条 assistant 消息没有 content 也没有 reasoning_content, 无法续写")
         enable_thinking = cont == "reasoning" # is_thinking: 正文续写已过思考, 思考内续写从思考中继续
-    cont_out, mm_out = {}, {}
-    ids = build_tokens(msgs, enable_thinking, cont, cont_out, mm_out)
+    cont_out, mm_out, skip_out = {}, {}, []
+    ids = build_tokens(msgs, enable_thinking, cont, cont_out, mm_out, tools, skip_out)
     temp = body.get("temperature")
     sp = dict(SAMPLING)
     if temp is not None:
@@ -298,9 +463,10 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     if mm_out["pos"]:
         mm_pos = np.asarray(mm_out["pos"], dtype=np.int32)
         mm_embd = np.concatenate(mm_out["embd"]).astype(np.float32, copy=False) # (占位数, 6144), 与 pos 一一对应
-    cache = mimo.cache_plan(ids, mm_out["blocks"]) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界, 媒体块用内容 sha256)
+    cache = mimo.cache_plan(ids, mm_out["blocks"], skip_out) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界, 媒体块用内容 sha256, 连续 tool 结果一个段)
     return {"ids": ids, "thinking": enable_thinking, "think": think, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
             "mm_pos": mm_pos, "mm_embd": mm_embd, "n_media": len(mm_out["embd"]), "cache": cache,
+            "tools": tools is not None, "tool_props": tool_props(tools),
             "sampling": sp, "seed": seed, "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
@@ -316,7 +482,7 @@ def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行; 生成
     if len(p["ids"]) >= mimo.ctx():
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {mimo.ctx()}")
     g = mimo.generate(p["ids"], mimo.ctx() - len(p["ids"]), think=p["think"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)),
-                      mm_pos=p["mm_pos"], mm_embd=p["mm_embd"], cache=p["cache"], **p["sampling"])
+                      tools=p["tools"], mm_pos=p["mm_pos"], mm_embd=p["mm_embd"], cache=p["cache"], **p["sampling"])
     try:
         yield from g
     finally:
@@ -331,6 +497,7 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
         self.reasoning = ""
         self.content = ""
         self.ids = {"reasoning_content": [], "content": []} # 每个字段生成的 token (不含 <think> / </think> 和停止 token), 存进输出 token 缓存
+        self.tool_toks = [] # 函数调用段的全部 token (从第一个 <tool_call> 起, 不含最后的停止 token); 不进上面的文本和 ids (不进输出 token 缓存)
 
     def add(self, field, new):
         if field == "reasoning_content":
@@ -339,7 +506,16 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
             self.content += new
         return field, new
 
-    def push(self, tok): # 返回 (字段名, 新增文本): 每个 token 都返回一次, 没有新增文本 (<think>、</think>、停止 token、字符还不完整) 时是空串
+    def push(self, tok): # 返回 (字段名, 新增文本): 每个 token 都返回一次, 没有新增文本 (<think>、</think>、停止 token、字符还不完整) 时是空串; 函数调用段的 token 一律返回空串 (流式借此保活)
+        if not self.tool_toks and tok == mimo_tok.CTL["<tool_call>"]: # 进入函数调用段 (状态机保证此时思考已结束): 正文还不完整的字节先吐出来
+            self.tool_toks.append(tok)
+            new = self.dec.decode(b"", final=True)
+            self.dec.reset()
+            return self.add("content", new)
+        if self.tool_toks:
+            if tok not in mimo.EOS_IDS:
+                self.tool_toks.append(tok)
+            return "content", ""
         field = "reasoning_content" if self.in_reasoning else "content"
         if tok == mimo.THINK: # 思考模式第一个 token (采样状态机保证), 结构 token 不进文本
             return field, ""
@@ -410,7 +586,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         try:
             with G_lock:
-                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}{', 续写 ' + p['cont'] if p['cont'] else ''}{f', 媒体 {p['n_media']} 个 ({len(p['mm_pos'])} 占位)' if p['n_media'] else ''}, {p['sampling']}, seed={p['seed']}")
+                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}{', tools' if p['tools'] else ''}{', 续写 ' + p['cont'] if p['cont'] else ''}{f', 媒体 {p['n_media']} 个 ({len(p['mm_pos'])} 占位)' if p['n_media'] else ''}, {p['sampling']}, seed={p['seed']}")
                 if stream:
                     self.handle_stream(p, rid)
                 else:
@@ -443,12 +619,15 @@ class Handler(BaseHTTPRequestHandler):
             dec.push(tok)
         dec.finish()
         save_output(dec, p)
+        calls = parse_tool_calls(dec.tool_toks, p["tool_props"]) if dec.tool_toks else []
         msg = {"role": "assistant", "content": dec.content}
         if p["thinking"]:
             msg["reasoning_content"] = dec.reasoning
+        if calls:
+            msg["tool_calls"] = calls
         self.send_json(200, {
             "id": rid, "object": "chat.completion", "created": int(time.time()), "model": G_args.model_name,
-            "choices": [{"index": 0, "message": msg, "finish_reason": "stop" if last in mimo.EOS_IDS else "length"}],
+            "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if calls else ("stop" if last in mimo.EOS_IDS else "length")}],
             "usage": make_usage(p, n_out),
         })
 
@@ -468,7 +647,10 @@ class Handler(BaseHTTPRequestHandler):
             gen.close() # 客户端断开时也会走到这里, 结束生成并释放锁
             field, rest = dec.finish()
             save_output(dec, p) # 客户端断开时也存 (客户端可能保留了已收到的部分)
-        fin = {**base, "choices": [{"index": 0, "delta": {field: rest}, "finish_reason": "stop" if last in mimo.EOS_IDS else "length"}]} # rest: 截断时剩下的不完整字节 (U+FFFD), 一般为空串
+        calls = parse_tool_calls(dec.tool_toks, p["tool_props"]) if dec.tool_toks else []
+        if calls: # 函数调用段流式时每 token 发过空串保活, 攒完整后一次性发一个带 tool_calls 的 delta
+            self.write_sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": k, **c} for k, c in enumerate(calls)]}, "finish_reason": None}]})
+        fin = {**base, "choices": [{"index": 0, "delta": {field: rest}, "finish_reason": "tool_calls" if calls else ("stop" if last in mimo.EOS_IDS else "length")}]} # rest: 截断时剩下的不完整字节 (U+FFFD), 一般为空串
         if p["include_usage"]: # OpenAI: stream_options.include_usage 时在 [DONE] 前单独发一个 choices 为空、带 usage 的 chunk
             self.write_sse(fin)
             self.write_sse({**base, "choices": [], "usage": make_usage(p, n_out)})

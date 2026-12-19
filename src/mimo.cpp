@@ -841,6 +841,7 @@ namespace {
 
 const int N_TEXT = 151643; // 普通文本 token [0, N_TEXT); 之后是控制 token (added tokens 到 151674, 再往后是 lm_head 补齐, 不可采样)
 const int TOK_THINK = 151667, TOK_THINK_END = 151668; // <think> </think>
+const int TOK_TC = 151657, TOK_TCE = 151658; // <tool_call> </tool_call> (函数调用的边界; 块内的 <function=/<parameter= 是普通文本)
 const int EOS0 = 151643, EOS1 = 151645, EOS2 = 151672; // 官方 generation_config eos: <|endoftext|> <|im_end|> <|mimo_audio_eod|>
 uint64_t G_rng = 0x853c49e6748fea9bULL; // 采样 RNG (splitmix64, 与 glm/qwen 相同)
 vector<float> G_swork; // 采样工作区 (logits 副本), 以下都是一次性分配
@@ -1029,7 +1030,7 @@ vector<int> G_gq; // 生成 token 队列 (单调追加, G_gq_rd 是读指针, �
 size_t G_gq_rd = 0;
 bool G_gen_done = true;
 bool G_gen_job = false; // 有待运行的生成任务 (参数在 G_ga / G_gen_toks)
-struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, max_new; } G_ga; // think: 0 正文 1 思考前 2 思考中
+struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, tools, max_new; } G_ga; // think: 0 正文 1 思考前 2 思考中; tools: 允许函数调用
 vector<int> G_gen_toks; // 本次生成的 prompt
 vector<int> G_gen_out; // 本次生成的输出 (presence_penalty 的 hist)
 vector<float> G_gen_lg; // 生成线程的 logits 缓冲
@@ -1045,19 +1046,24 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次); 每次�
     Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
     G_mm_n = 0; // 媒体注入只发生在 prefill; python 的缓冲之后可能失效, 立即清
     G_gen_out.clear();
-    int phase = G_ga.think;
+    int phase = G_ga.think; // 思考/工具状态机: 0 正文, 1 思考前, 2 思考中, 3 调用块内, 4 刚出 </tool_call>; 将来加回退时, 使 phase 变化的 token 不可回退
     while ((int)G_gen_out.size() < G_ga.max_new && !G_gen_cancel.load()) {
-        int spec[3], ns = 0, allow_text = 1; // 当前位置的可采样集合 (思考状态机): 结构是硬保证
+        int spec[4], ns = 0, allow_text = 1; // 当前位置的可采样集合 (状态机): 边界结构是硬保证 (块内 XML 是普通文本, 解析端 best-effort)
         if (phase == 1) { spec[ns++] = TOK_THINK; allow_text = 0; } // 思考模式第一个 token 固定 <think> (与模板历史轮次的还原逐 token 对应)
         else if (phase == 2) spec[ns++] = TOK_THINK_END; // 思考中不能直接结束
+        else if (phase == 3) spec[ns++] = TOK_TCE; // 调用块内: 文本直到 </tool_call>, 不能结束
+        else if (phase == 4) { spec[ns++] = TOK_TC; spec[ns++] = EOS1; allow_text = 0; } // 刚出 </tool_call>: 下一个调用或 <|im_end|> 二选一 (紧凑格式, 调用间无分隔)
         else {
             spec[ns++] = EOS0;
             spec[ns++] = EOS1;
             spec[ns++] = EOS2;
+            if (G_ga.tools) spec[ns++] = TOK_TC; // 正文里随时可发起调用 (模板里正文与第一个调用之间没有分隔)
         }
         int t = mimo_sample_spec(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), spec, ns, allow_text);
         if (phase == 1) phase = 2;
         else if (phase == 2 && t == TOK_THINK_END) phase = 0;
+        else if (phase == 3 && t == TOK_TCE) phase = 4;
+        else if (t == TOK_TC) phase = 3; // 正文 (tools 时) / 刚出 </tool_call> 两种状态可进调用块
         G_gen_out.push_back(t);
         {
             std::lock_guard<std::mutex> lk(G_gq_mu);
@@ -1090,9 +1096,10 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
 
 extern "C" {
 
-void mimo_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new,
+void mimo_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int tools, int max_new,
                    const int* mm_pos, const float* mm_embd, int mm_n, int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key) {
     // think: 0 正文模式 (不思考 / 正文续写), 1 思考模式从头 (先出 <think>), 2 思考中续写; 结束 token / 思考规则和采样都在 C++ 里
+    // tools: 允许函数调用 (思考结束后可采样 <tool_call>, 之后按状态机约束边界 token)
     // mm_pos/mm_embd: 媒体占位 token 的绝对位置 (升序) 与 f32 embedding 行 (mm_n, D), prefill 时覆盖 embed 查表结果;
     // 两个缓冲不拷贝 (可能很大), 调用方 (mimo.py generate) 必须持有到生成结束; 不用传 0/空
     // n_cp 等是前缀缓存点 plan (mimo.py cache_plan), 不用缓存传 0/空
@@ -1106,7 +1113,7 @@ void mimo_generate(const int* toks, int n, float temperature, int top_k, float t
         G_mm_pos = mm_pos;
         G_mm_embd = mm_embd;
         G_mm_n = mm_n;
-        G_ga = {temperature, top_p, min_p, presence_penalty, top_k, think, max_new};
+        G_ga = {temperature, top_p, min_p, presence_penalty, top_k, think, tools, max_new};
         G_gen_ncp = n_cp;
         if (n_cp > 0) {
             G_gen_cpos.assign(cp_pos, cp_pos + n_cp);

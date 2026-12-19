@@ -26,9 +26,19 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 
 ## 2. 请求字段
 
-支持: `messages` (role: system / developer / user / assistant, content 字符串或分段列表: text / image_url / video_url / input_audio), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking` (也接受放在 `chat_template_kwargs` 里; `reasoning_effort` 只接受 none / minimal 表示关闭思考, 其它值 400 — 本模型没有 effort)。其余字段忽略。
+支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或分段列表: text / image_url / video_url / input_audio), `tools` (函数调用, 见下), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking` (也接受放在 `chat_template_kwargs` 里; `reasoning_effort` 只接受 none / minimal 表示关闭思考, 其它值 400 — 本模型没有 effort)。其余字段忽略。
 
-**不支持** (带了直接 400): 函数调用 (`tools` / 消息里的 `tool_calls` / tool 消息)、自定义采样 (`sampler_cpp` / `sample_options`)、媒体分段上的 `fps` / `media_resolution` 字段 (见第 3 节)。
+**不支持** (带了直接 400): 自定义采样 (`sampler_cpp` / `sample_options`)、媒体分段上的 `fps` / `media_resolution` 字段 (见第 3 节)。
+
+### 函数调用 (tools)
+
+整体与 glm/qwen 相同 (开关、请求校验、best-effort 解析、多层回传、流式行为), 本节写 MiMo 的差异:
+
+- **开关**: `tools` 的存在与否是唯一开关 (带了必须是非空的对象列表, 空列表 400; `tool_choice` 等其它控制字段一律忽略)。不带 tools 时采样不到 `<tool_call>`, 但历史消息里的调用照常渲染
+- **渲染** (与官方模板逐字一致): tools 定义是 prompt 最前面的独立 system 块 (`You are provided with the following tools:\n\n<tools>` + 每个工具整对象 tojson + `\n</tools>`, **没有格式指令文字**, `<tools>` 是纯文本); 用户 system 是另一个块。调用格式是**紧凑 XML**: `<tool_call><function=名字><parameter=参数>值</parameter>…</function></tool_call>`, 无任何排版换行、参数值 verbatim (string 原样, 其它 tojson), 多个调用背靠背、与正文之间也无分隔。tool 结果每条一个普通块 `<|im_start|>tool\n内容<|im_end|>` (词表里的 `<tool_response>` token 官方模板不用, 本服务也不用)
+- **采样状态机** (C++, gen_run): 思考结束后才能出 `<tool_call>`; 块内只放行 文本/`</tool_call>` (不能结束), `</tool_call>` 后只放行 `<tool_call>`/`<|im_end|>` 二选一。**只有边界 token 是硬保证** — 块内的 `<function=`/`<parameter=` 是普通文本自由生成, 调用结束后一次性 best-effort 解析 (类型按 tools 的 schema: string/未声明原样, 其它 json.loads 失败保持字符串; 值 verbatim 不摘任何换行; 重复参数名后者覆盖; 名字/值原文不 strip), **解析失败不报错**: 函数名固定为 `__unparsed__`、无参数、带 `parse_error` 字段, 原文仍在 raw_output 里
+- **返回**: 生成顺序 思考(可选) → 正文(可选, 一定在调用之前) → 调用(可连续多个) → `<|im_end|>`; `tool_calls` 按 OpenAI 格式 (`id`/`type`/`function.name`/`function.arguments`, arguments 是 JSON 字符串), `finish_reason` 为 `"tool_calls"`。每个调用带 4 个自定义 key: `raw_output` (`<tool_call>` 块内原文**单字符串**) + 协议标识 `template_level_protocol` (`jtc.raw_xml.mimo_v26.v1_0`), `raw_token_ids` (块含外壳的完整 token, int24 小端 base64) + 分词标识 `tokenizer_match_version` (`jtc.mimo2.v2_6.v1_0`); 流式时调用段每个 token 发一个空串 content 保活, 攒完整后一次性发一个带 `tool_calls` 的 delta
+- **回传**: 带 tool_calls 的 assistant 后面**必须**紧跟数量相等、顺序一致的 tool 结果 (双方都有 id 时按位置比对, 否则 400); 重建按层回退, 每层先验版本标识: `raw_token_ids` (逐 token 精确) > `raw_output` (本协议原文重分词; 也认 glm 的 `jtc.one_name_then_paired_key_value_key_first.v1_0` 结构化协议, 还原成本模板紧凑 XML) > `name`/`arguments` (string 原样其它 tojson)。**qwen 的 `jtc.raw_xml.qwen35.v1_0` 不认**: 语法相同但换行语义不同 (qwen 原文带排版换行且解析时摘除, 本模板 verbatim), 直接嵌入会把排版换行变进参数值 — qwen 的调用回传会落到 name/arguments 层 (语义正确, token 非精确)。结尾是带 tool_calls 的 assistant 报 400 (调用不支持续写); 函数调用相关文本 (调用段、tool 结果) 不查也不写输出 token 缓存 (思考和正文照常)
 
 采样默认值是 MiMo 官方 (generation_config / README Recommended sampling): temperature 1.0, top_p 0.95 (top_k / min_p / presence_penalty 关闭)。采样在 C++ 里 (`mimo_sample_spec`), 过滤语义与顺序按 HF transformers: presence_penalty → temperature → top_k → top_p → min_p; 可采样集合 = 普通文本 [0, 151643) + 当前状态的特殊 token (见下); 其余控制 token 不参与采样。结束 token 按官方 generation_config 三个: `<|endoftext|>` `<|im_end|>` `<|mimo_audio_eod|>`。
 
@@ -78,7 +88,7 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 
 整体与 [glm5.3-mixed](https://github.com/jtc1246/glm5.3-mixed) 相同 (写入/加载的线程结构、direct IO、失效覆盖、无清理), 本节只写 MiMo 的差异:
 
-- **缓存点**: 每个 `<|im_end|>` 之前 (消息边界, mimo.py cache_plan)。输出缓存点 = prompt + 输出 (不含结束 token, 它没算进 KV): 下一轮 prompt 里的 `<|im_end|>` 正好接在这个位置, 所以**任何结束方式 (正常 / 长度上限 / 客户端断开) 都会写输出点**, 配合输出 token 缓存精确还原, 下一轮可整体命中
+- **缓存点**: 每个 `<|im_end|>` 之前 (消息边界, mimo.py cache_plan); 例外: 同一轮函数调用的多个 tool 结果块是**一个缓存段**, 中间的 `<|im_end|>` 不是点 (build_tokens 的 skip_out)。输出缓存点 = prompt + 输出 (不含结束 token, 它没算进 KV): 下一轮 prompt 里的 `<|im_end|>` 正好接在这个位置, 所以**任何结束方式 (正常 / 长度上限 / 客户端断开) 都会写输出点**, 配合输出 token 缓存精确还原, 下一轮可整体命中 (调用轮以 `<|im_end|>` 结束, 同样适用)
 - **媒体**: key 序列化时每个媒体块 (结构 + 时间戳 + 占位的整块 token) 换成 `int32 [-1, token 数]` + 原始字节 sha256 (32 字节) — 占位 token 的 embedding 由媒体内容决定, 同样的 token 布局不同内容必须区分开。媒体没有自己的缓存点, 与所在的 user 消息同一段; 命中段内的媒体不需要 embedding 注入 (prefill 从命中位置开始, 注入自动跳过之前的占位)
 - **目录/文件**: 每点一个目录 `<dir>/ab/cd/<64 hex key>`: `metadata.txt` (文本, 最后写, 末行 END 才有效; 含模型标识, 不一致视为无效) + `kvcache.bin` (本段 KV, direct IO)。文件 = [SWA 窗口块预留区 20889600B] + 全注意力层子段依次存放 (大输入段按 8192 token 切, 输出按 1024 token 增量追加), 每块补齐 4096。全注意力层 (10 层) 每 token 27200B (Q8_0 四平面: K 量化值/scale + V 量化值/scale)
 - **SWA 层** (60 层, 8192 槽环形, 窗口 128): 从位置 pos 继续需要 [pos-128, pos) 的窗口行, 窗口块 = 该点的完整窗口 min(pos, 128) 行 (跨段自包含, ≤20.9MB ≈ 768 token 的子段字节)。**按 qwen 的 state 稀疏规则保存 (阈值 1024/256, qwen 是 2048/512, 其余相同)**: 所在 1024 块 (按 pos-1) 内的第一个缓存点写 (首点恒写); prompt 最后一个点和输出点另外在距上一个有窗口的点 ≥256 时也写; 已有效存在的点不重写也不补 (metadata 的 swa_rows, 0 = 没写)。**命中 = 链有效前缀内从后往前第一个自身有窗口块的点** (KV 每点都有, 无窗口的点不能作继续点), 之后的 KV 段重算重写 (回退 <1024+256 token); 窗口块只加载命中终点那一个。拷出时窗口行必须还在槽里: prefill 的 chunk 在要写窗口的点处截断 (覆盖线 watermark-8192 在窗口之外, 无窗口的点不截断); 输出点在结束时拷, 末尾 128 行永远是最新写入
@@ -88,4 +98,4 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 
 ## 6. 测试
 
-tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_prefix_cache.py` (磁盘前缀缓存端到端: 媒体 plan + 写入/命中/短消息 SWA 窗口拼接/大段/长输出, 直接加载引擎), `test_sample.py` (host 统计快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_sample_gpu.py` (GPU 统计快路径 vs 全量, 需要引擎), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存)。
+tests/ 下: `test_tok.py` (tokenizer 对比), `test_template.py` (build_tokens vs 官方模板渲染, 含 tools 块/历史调用/tool 结果), `test_tools.py` (函数调用单元: 三层重建/best-effort 解析/请求校验/Decoder 分流/缓存段合并), `test_continue.py` (续写 token 级验证), `test_tokdb.py` (输出 token 缓存), `test_asis.py` (原样文本往返), `test_prefix_cache.py` (磁盘前缀缓存端到端: 媒体 plan + 写入/命中/短消息 SWA 窗口拼接/大段/长输出, 直接加载引擎), `test_sample.py` (host 统计快路径 vs 全量路径逐 seed 一致 + numpy 语义参考, 不需要引擎但加载 so 需要 CANN 环境), `test_sample_gpu.py` (GPU 统计快路径 vs 全量, 需要引擎), `test_mm_units.py` (多模态离线: 自实现 mel/重采样的信号学验证 + 图片 token 数 vs 官方估算 + server 层媒体解析/各种 400, 塔用桩), `test_mm_media.py` (媒体转换端到端: 加载三个塔, ffmpeg 合成音视频, token 布局/数量/缓存往返与 mtime), `test_server.py --base http://127.0.0.1:8000/v1` (端到端: 思考/非思考、流式、seed、多轮还原、续写、400、并发排队), `test_mm_server.py` (多模态端到端: 红色圆形图/正弦音频/testsrc 视频的真实问答 + 媒体缓存)。

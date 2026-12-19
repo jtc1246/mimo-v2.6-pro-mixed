@@ -14,7 +14,7 @@ def post(body, stream=False):
     resp = urllib.request.urlopen(req, timeout=3600)
     if not stream:
         return json.load(resp)
-    reasoning, content, finish, usage = "", "", None, None
+    reasoning, content, finish, usage, calls = "", "", None, None, None
     for line in resp:
         line = line.decode().strip()
         if not line.startswith("data: ") or line == "data: [DONE]":
@@ -24,8 +24,9 @@ def post(body, stream=False):
         if ch.get("choices"):
             reasoning += ch["choices"][0]["delta"].get("reasoning_content", "")
             content += ch["choices"][0]["delta"].get("content", "")
+            calls = ch["choices"][0]["delta"].get("tool_calls") or calls
             finish = ch["choices"][0].get("finish_reason") or finish
-    return {"reasoning": reasoning, "content": content, "finish": finish, "usage": usage}
+    return {"reasoning": reasoning, "content": content, "finish": finish, "usage": usage, "tool_calls": calls}
 
 
 def main():
@@ -77,7 +78,28 @@ def main():
     ok = "reasoning_content" in m4 and m4["content"]
     fails += not ok
     log(f"{'✅' if ok else '❌'} [思考内续写] reasoning+={m4.get('reasoning_content', '')[:60]!r} content={m4['content'][:40]!r}")
-    for tag, body in [("tools", {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "f"}}]}),
+    # 函数调用端到端: 发起调用 -> 回传结果 -> 第二轮用结果回答; 多轮原样回传 (raw_token_ids 层精确重建)
+    WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "查询一个城市当前的天气", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string", "description": "城市名"}}, "required": ["city"]}}}
+    uq = {"role": "user", "content": "北京现在天气怎么样? 请用工具查。"}
+    r5 = post({"messages": [uq], "tools": [WEATHER], "temperature": 0})
+    m5 = r5["choices"][0]["message"]
+    calls = m5.get("tool_calls") or []
+    args5 = json.loads(calls[0]["function"]["arguments"]) if calls else {}
+    ok = r5["choices"][0]["finish_reason"] == "tool_calls" and len(calls) == 1 and calls[0]["function"]["name"] == "get_weather" and "北京" in str(args5.get("city", "")) and "parse_error" not in calls[0]
+    fails += not ok
+    log(f"{'✅' if ok else '❌'} [发起调用] finish={r5['choices'][0]['finish_reason']} calls={[(c['function']['name'], c['function']['arguments']) for c in calls]}")
+    msgs5 = [uq, m5, {"role": "tool", "tool_call_id": calls[0]["id"] if calls else "x", "content": "晴, 气温 3 度, 西北风"}] # m5 原样回传 (raw_token_ids 层逐 token 还原)
+    r6 = post({"messages": msgs5, "tools": [WEATHER], "temperature": 0})
+    m6 = r6["choices"][0]["message"]
+    ok = r6["choices"][0]["finish_reason"] == "stop" and not m6.get("tool_calls") and ("3" in m6["content"] or "晴" in m6["content"])
+    fails += not ok
+    log(f"{'✅' if ok else '❌'} [结果回传后回答] {m6['content'][:80]!r}")
+    r7 = post({"messages": [uq], "tools": [WEATHER], "temperature": 0, "stream": True}, stream=True)
+    ok = r7["finish"] == "tool_calls" and r7["tool_calls"] and r7["tool_calls"][0]["function"]["name"] == "get_weather"
+    fails += not ok
+    log(f"{'✅' if ok else '❌'} [流式调用: 一次性 tool_calls delta] finish={r7['finish']}")
+    for tag, body in [("tools 空列表", {"messages": [{"role": "user", "content": "hi"}], "tools": []}),
                       ("图片", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": "data:image/png;base64,xx"}]}]}),
                       ("effort medium", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"}),
                       ("自定义采样", {"messages": [{"role": "user", "content": "hi"}], "sampler_cpp": "int x;"})]:
