@@ -4,9 +4,9 @@ MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注�
 
 权重 = 自包含量化 checkpoint `mimo_int2_aff_v1` (318GB, 专家 2.625 bpw = 2bit 码 + s fp16@g128 + b fp16@g32; 注意力/dense q4_K, embed q4_K, lm_head q6_K; 格式见 mimo_quant/quant_format.md)。磁盘文件只读, 全部格式转换在加载期。
 
-## 当前状态 (decode 完成)
+## 当前状态
 
-- ✅ decode 端到端 (GPU + 8 芯 NPU): 浅 ctx **~27 ms/token (37 tok/s)**; 相位分解 (MIMO_PROF=1): GPU 注意力链 11.1 + 等 NPU 12.3 (178µs/层) + 路由 2.1 + 归约 0.4
+- ✅ decode 端到端 (GPU + 8 芯 NPU): 浅 ctx **~24 ms/token (41.5 tok/s, API 实测)**, 960k 处 45ms (22.1 tok/s); 内核口径浅 23.2ms (融合单遍浅 ctx 注意力 + NPU 等待窗 L2 预取下一层权重后), 相位分解用 MIMO_PROF=1
 - ✅ NPU 片上严格 2.625 bpw (每芯 41.0GB): 不存 W2 修正平面, Σu 由 **m=2 mmad 的第二行 (全 1 向量) 同条指令现算** (C0−128·C1 整数域精确, 精度优于存 f32 W2); 单芯单测 gu/down vs f64 相对 <1e-6, hrep 逐字节一致, 整层链 125.8µs = gu 69.8 + down 53.4 (300 Gw/s; 存 W2 版 119µs, 2.625 的代价 ~6%)
 - ✅ KV 全 Q8_0 (ggml 语义) + SWA 层 16384 槽环形 (窗口 128; 槽数 >= prefill chunk + 窗口, 且余量让前缀缓存窗口块免截断拷出): **1M ctx = 31.2GB, 默认 MIMO_CTX=1048576**
 - ✅ 正确性: 逐层对照 vs 官方 bf16 modeling (同路由下层 0-55 rel ≤0.008, 最终 logits GPU 路径 top1 一致/KL 9e-5, NPU 路径 (A8) top1 一致/KL ~1.4e-3); 自写 tokenizer 与官方逐 id 一致
@@ -14,6 +14,39 @@ MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注�
 - ✅ 自定义采样 (见 [docs/custom_sampler.md](docs/custom_sampler.md), glm/qwen 同款, 编译镜像通用): 请求带 C++ 源码 → chroot 隔离编译成 wasm → WAMR 解释执行, 每步拿全词表 f32 logits 自选 token (状态机硬校验); 自定义输出通道 (每 token 带额度) + 用户交互 (sample 内经 websocket 问客户端) + 回退 (sample 返回 -n 撤回 n 个, openai 只发已确认 token, 前缀缓存只写已确认位置)
 - ✅ 多模态输入 (mimo_mm.py): 图片 / 视频 (有音轨一定带声音, 时间戳交错) / 音频, 官方三塔 bf16 CUDA ~3GB + 自实现预处理 (ffmpeg 解码 + 自写 mel/重采样), 上限按官方 API (fps=2 固定 / 2048 帧 / 131072 token / 单帧 300 token), 只支持 base64 且只能在 user 消息; 媒体转换缓存按 sha256 落盘 (mtime = 最后使用); 合成媒体实测: 红圆/彩条视频/正弦音全部识别正确
 - ✅ 磁盘前缀缓存 (src/cache.h, 结构同 glm): 缓存点在每个 `<|im_end|>` 之前, 输出点任何结束方式都写; direct IO + 多线程读写流水; 全注意力层整段 + SWA 窗口块 (完整 128 行, 按 qwen state 稀疏规则存, 阈值 1024/256, 命中回退到最近窗口点); 媒体块按内容 sha256 进 key; 命中与不缓存逐 token 一致 (tests/test_prefix_cache.py)
+
+## 性能测试
+
+测量全部通过 OpenAI 兼容服务的流式接口完成 (`tests/bench_api.py`, 客户端只用标准库计时, 服务端代码零改动, 与 glm5.3-mixed 同一套方法), commit `103a870`, 服务默认采样 (thinking 开, seed 固定), 问题设计为连续书写整数 (模型会一直续写不停)。
+
+输出 (decode): 客户端逐 SSE 事件计时 (每个事件恰好一个 token), 收满目标数量后主动断开; ≥1024 的上下文由磁盘前缀缓存命中还原:
+
+| 上下文 | 输出 token 数 | decode 速度 |
+|---|---|---|
+| 64 | 64 / 256 / 1024 | 41.6 / 41.5 / 41.5 tok/s |
+| 1024 | 64 / 256 / 1024 | 41.7 / 41.6 / 41.5 tok/s |
+| 4096 | 1024 | 41.3 tok/s |
+| 16384 | 1024 | 40.9 tok/s |
+| 65536 | 1024 | 39.3 tok/s |
+| 256k | 1024 | 33.8 tok/s |
+| 512k | 1024 | 28.3 tok/s |
+| 960k | 1024 | 22.1 tok/s |
+
+首 token 延迟 (现场 prefill; 请求体大头先发好、最后 1 字节发出时开始计时, 到收到第一个输出 token, 取 3 次中位; 输入规格故意取不到 4096 整数倍, 避免多出一个小 chunk):
+
+| 输入 token 数 | 首 token 延迟 | 折合 tok/s (整段平均) |
+|---|---|---|
+| 960 | 2.92s | 328 |
+| 2000 | 5.20s | 384 |
+| 4000 | 9.55s | 419 |
+| 8150 | 10.61s | 768 |
+| 16300 | 21.55s | 756 |
+
+prefill 以 4096 token 的 chunk 成对流水处理: 输入不足两个 chunk 时没有流水, 整段平均偏慢; 贴满 chunk 对的输入最快 (扫 960~32700 后最快是 8150 处的 **768 tok/s**, 16300/24500/32700 在 727~756)。
+
+输入 (prefill): 960 条恰好 1024 token 的 user 消息, 单个请求从空上下文一路 prefill 到 960k (983043 token 共 4144s, 平均 237 tok/s); 每条消息边界即一个前缀缓存点, 下图每个 chunk 对 (8192 token) 的速度取自各缓存点文件的落盘时刻, 原始计时数据在 [resources/pf_curve_960k.json](resources/pf_curve_960k.json):
+
+![MiMo V2.6 Pro prefill 速度曲线 (0→960k)](resources/pf_curve_960k.png)
 
 ## 用法
 
@@ -35,7 +68,8 @@ python -u server.py --port 8002 --cache-dir ../mimo_cache      # OpenAI 兼容�
 
 - `src/` — `mimo.cpp` (host 主体 + 采样 + 生成队列) + `kernels.cu` (CUDA: q4_K/Q8_0 gemv, GQA+SWA+sink flash-decoding 注意力, rope, W2 affine 回退 gemv) + `kernels_mimo_npu.cpp` (Ascend C: W2A8 affine gu/down + doorbell) + `npu.h` (8 芯调度 + 加载期 repack) + `repack_w2.h` + `bar.h` + `cu.h`; `compile.sh` 一键编译 `libmimo.so` (需 CANN_HOME + conda env local_llm 的 nvcc)
 - `mimo.py` — ctypes 包装 (init/step/step_dbg/kvrow/route + generate 生成队列); `mimo_tok.py` — 自实现 tokenizer; `server.py` — OpenAI 兼容服务 ([docs/server.md](docs/server.md)); `mimo_mm.py` — 多模态编码 (官方三塔 + 预处理 + 媒体缓存); `tools/` — 静态 ffmpeg (`get_ffmpeg.sh` 从本仓库 [release](https://github.com/jtc1246/mimo-v2.6-pro-mixed/releases/tag/ffmpeg) 下载, 二进制不进 git); python 依赖见 `requirements.txt` (与 glm/qwen 同一 conda 环境)
-- `tests/` — `ref_dump.py` (官方 modeling + checkpoint 的逐层参考 dump, conda env quant, 支持 --force-route 同路由对照) + `test_layer.py` (引擎逐层对照) + `test_gen.py` (贪心生成 vs generate_final 历史输出) + `npu_w2moe/` (NPU 单芯专家链单测 + 压测) + server 测试 (`test_tok.py` / `test_template.py` / `test_continue.py` / `test_tokdb.py` / `test_asis.py` / `test_sample.py` / `test_prefix_cache.py` / `test_server.py`, 见 docs/server.md 第 5 节)
+- `tests/` — `ref_dump.py` (官方 modeling + checkpoint 的逐层参考 dump, conda env quant, 支持 --force-route 同路由对照) + `test_layer.py` (引擎逐层对照) + `test_gen.py` (贪心生成 vs generate_final 历史输出) + `npu_w2moe/` (NPU 单芯专家链单测 + 压测) + server 测试 (`test_tok.py` / `test_template.py` / `test_continue.py` / `test_tokdb.py` / `test_asis.py` / `test_sample.py` / `test_prefix_cache.py` / `test_server.py`, 见 docs/server.md 第 5 节) + `bench_api.py` (上面性能测试的客户端)
+- `resources/` — `WAMR-2.4.5.tar.gz` (自定义采样用的 wasm 解释器源码), `pf_curve_960k.*` (README 的 prefill 曲线与原始数据)
 
 ## W2A8 affine NPU 格式要点
 
