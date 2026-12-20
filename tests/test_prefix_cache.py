@@ -148,6 +148,16 @@ out16, ev16, st16, _ = gen(ids10, max_new=16)
 out17, ev17, st17, _ = gen(ids10, max_new=16)
 chk("环形边界 (贴边窗口 + 跨 wrap 跨段窗口) 命中输出确定", out17 == out16 and st16[0] == st17[0] == pos10[1] == expect_hit(pos10), f"pos={pos10}, stats {st15} -> {st16}")
 
+# state.bin 被外部删掉省盘的情况: 该点不能再当命中终点, 回退到前一个有 state 的点; 回退请求重算该段时只补写 state.bin (KV/metadata 不动), 下一次命中就恢复
+key_w2 = plan15[2][32:64].hex()
+sp_w2 = os.path.join(CACHE, key_w2[:2], key_w2[2:4], key_w2, "state.bin")
+mt_w2 = os.path.getmtime(os.path.join(CACHE, key_w2[:2], key_w2[2:4], key_w2, "kvcache.bin"))
+os.remove(sp_w2)
+out18, ev18, st18, _ = gen(ids10, max_new=16)
+chk("终点 state.bin 被删: 回退到前一个窗口点", st18[0] == pos10[0] and st18[1] == 0, f"stats={st18}")
+out18b, _, st18b, _ = gen(ids10, max_new=16)
+chk("回退请求补写了 state (kvcache 未动), 再次命中恢复", st18b[0] == pos10[1] and os.path.exists(sp_w2) and os.path.getmtime(os.path.join(CACHE, key_w2[:2], key_w2[2:4], key_w2, "kvcache.bin")) == mt_w2, f"stats={st18b}")
+
 # 输出点跨 1024 块时写窗口 (长度上限结束也写), 窗口跨进 prompt 段; 下一轮命中到输出点
 m3 = [IM_START] + u + filler[: 992 - len(u)] + [IM_END]
 ids8 = m3 + [IM_START] + mimo_tok.encode("assistant\n")
@@ -173,6 +183,13 @@ out7, ev7, st7, _ = gen(ids4, max_new=2000)
 ids5 = next_user(ids4, ev7, "好的, 谢谢。")
 out8, ev8, st8, _ = gen(ids5, max_new=16)
 chk("长输出 (>1024) 输出点命中", len(ev7) > 1024 and st8[0] == len(ids4) + len(ev7), f"输出 {len(ev7)} tokens, stats={st8}")
+
+# 链上唯一窗口点的 state 也被删的极端: 命中 0, 从头重算并补写 state, 再请求命中恢复 (放最后, 点 13 被前面多个用例依赖)
+key_1 = plan1[2][:32].hex()
+os.remove(os.path.join(CACHE, key_1[:2], key_1[2:4], key_1, "state.bin"))
+out19, ev19, st19, _ = gen(ids1)
+out19b, _, st19b, _ = gen(ids1)
+chk("唯一窗口点的 state 被删: 命中 0 全重算, 补写后恢复", st19[0] == 0 and st19[1] == 0 and st19b[0] == 13 and len(out19) > 0, f"stats={st19} -> {st19b}")
 
 print(f"ℹ️ 缓存点总数 {n_points()}", flush=True)
 print("✅ 全部通过" if not fails else f"❌ 失败 {fails}", flush=True)

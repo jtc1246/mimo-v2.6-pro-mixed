@@ -2,13 +2,17 @@
 #define MIMO_CACHE_H
 // 磁盘前缀缓存 (结构与 glm5.3-mixed src/cache.h 相同, KV 全在 GPU 没有 host 分层; 本引擎多了 SWA 环形层, 见下):
 // 缓存点在每个 <|im_end|> 之前 (消息边界, 见 mimo.py cache_plan), key 链由 python 算 (媒体块替换成内容 sha256), 输出缓存点 (不含结束 token) 由这里接上输出 token 算
-// 每个缓存点一个目录 <dir>/ab/cd/<64 hex key>: metadata.txt (文本, 最后写, 末行 END 才有效) + kvcache.bin (本段 KV, direct IO)
-// kvcache.bin = [SWA 窗口块预留区 SWA_RESERVE] + 若干全注意力层子段依次存放 (大段按 SUB_TOK 切, 输出按 FLUSH_OUT 追加), 每块补齐 4096
+// 每个缓存点一个目录 <dir>/ab/cd/<64 hex key> (文件结构与 qwen 相同, 只是没有压缩这一步): metadata.txt (文本, 最后写, 末行 END 才有效)
+// + kvcache.bin (本段全注意力层 KV, direct IO) + 可选 state.bin (SWA 窗口块, Q8_0 原字节)
+// kvcache.bin = 若干全注意力层子段依次存放 (大段按 SUB_TOK 切, 输出按 FLUSH_OUT 追加), 每块补齐 4096
 // 子段内布局: [10 全注意力层 kq len*1536][10 层 ks len*96][10 层 vq len*1024][10 层 vs len*64], 紧密拼接; 子段 token 数列在 metadata 的 kv_segments
-// SWA 层 (60 个, 8192 槽环形, 窗口 128): 继续点需要 [pos-128, pos) 的窗口行, 窗口块 = 该点的完整窗口 min(pos, 128) 行 (跨段自包含, 布局同上, metadata 的 swa_rows; 0 = 本点没写)
+// SWA 层 (60 个, 环形, 窗口 128): 继续点需要 [pos-128, pos) 的窗口行, state.bin = 该点的完整窗口 min(pos, 128) 行 (跨段自包含, 布局同上, 行数在 metadata 的 swa_rows; 0 = 本点没写)
 // 窗口块按 qwen 的 state 稀疏规则保存 (阈值 1024/256, qwen 是 2048/512, 其余相同): 所在 1024 块 (按 pos-1) 内的第一个缓存点写;
-// prompt 最后一个缓存点和输出缓存点另外在距上一个有窗口的点 >= 256 时也写; 已有效存在的点不重写也不补
-// 命中 = 链有效前缀内从后往前第一个自身有窗口块的点 (KV 每点都有, 窗口块只加载命中终点那一个); 加载中途失败放弃整个命中从头算
+// prompt 最后一个缓存点和输出缓存点另外在距上一个有窗口的点 >= 256 时也写
+// 已有效存在的点 KV/metadata 不重写; 规则选中而 state.bin 缺失 (被外部删掉省盘, 每个 ~21MB) 时只补写 state.bin —
+// 但仅限命中点及之后的点 (它们的行是本次 prefill 重算的, 在环形槽里; 命中点之前的点等下次回退到更早时自然补上)
+// 命中 = 链有效前缀内从后往前第一个 state.bin 实际存在 (大小正确) 的点 — 不只看 metadata; 删掉 state 的点只是不能再当命中终点,
+// 它的 KV 作为链中间段照常可用; KV 每点都有, 窗口块只加载命中终点那一个; 加载中途失败放弃整个命中从头算
 // 拷出时窗口行必须还在槽里: 环形 16384 槽的余量 (16384-128 = 16256) >= 点在 chunk 对结束后拷出的最大滞后 8191, 所以 prefill 照常跑满 chunk,
 // 不需要在缓存点处截断 (全注意力层子段更不会被覆盖); 输出点在 finish 时拷窗口, 末尾 128 行永远是最新写入, 天然安全
 // 线程: 一个写盘线程, 只做文件 IO (Job 自包含: 路径/元数据文本/数据都在生成线程拷好); 加载读盘是 RD_TH 个常驻 worker, SWA 块一个任务 + 子段按 RD_CHUNK 切块一次性入队 (RD_WIN 限内存), 生成线程按块序消费 h2d, 读/传流水; 所有 GPU 拷贝在生成线程
@@ -112,8 +116,7 @@ const size_t MBUF = 8 << 20; // metadata 最大字节数
 
 inline size_t al(size_t x) { return (x + AL - 1) & ~(AL - 1); }
 inline size_t tok_bytes() { return (size_t)C_NF * (C_KQ + C_KS + C_VQ + C_VS); } // 全注意力层每 token 27200B
-inline size_t swa_rowb() { return (size_t)(C_NL - C_NF) * (C_KQ + C_KS + C_VQ + C_VS); } // SWA 窗口块每行 163200B (60 层四平面)
-const size_t SWA_RESERVE = 20889600; // 窗口块预留区 = 128 行 * 163200 (恰为 4096 倍数), 子段从这之后开始; 实际写 min(len, 128) 行
+inline size_t swa_rowb() { return (size_t)(C_NL - C_NF) * (C_KQ + C_KS + C_VQ + C_VS); } // SWA 窗口块 (state.bin) 每行 163200B (60 层四平面), 满 128 行补齐后 20889600B
 
 bool G_con = false; // mimo_cache_init 成功
 char G_cdir[2048] = {};
@@ -150,11 +153,11 @@ std::vector<uint8_t> CP_hash, CP_key; // n*32
 std::vector<uint8_t> CP_exist;
 int CP_hit = 0; // 命中加载的 token 数
 int CP_next = 0; // 下一个待写的输入点下标
-std::vector<uint8_t> CP_win; // 每个输入点是否要写窗口块 (cache_begin 按规则算好; 已存在的点恒 0)
+std::vector<uint8_t> CP_win; // 每个输入点是否要写窗口块 (cache_begin 按规则算好; 对已存在的点表示只补 state.bin)
 int CP_last_win = 0; // 输入点里最后一个有窗口块的位置 (含盘上已存在的; 输出点的 >= 256 规则用)
 int CP_prompt = 0; // prompt 总 token 数
 int CP_outmark = 0; // 输出点已拷出的位置
-uint64_t CP_outoff = 0; // 输出 kvcache.bin 已写字节 (子段区, 从 SWA_RESERVE 起)
+uint64_t CP_outoff = 0; // 输出 kvcache.bin 已写字节
 std::vector<int> CP_outsegs;
 char CP_outtmp[2304] = {}; // 输出点临时目录
 Sha::Ctx CP_outsha; // 最后一个输入点之后的 token 序列化 (prompt 尾 + 输出; prompt 尾不可能有媒体块)
@@ -243,8 +246,11 @@ const char* parse_int(const char* s, int& v) { // 跳过空格读一个非负整
 
 struct Meta {
     int start = 0, end = 0, swa = 0, n_segs = 0;
+    bool out = false; // type=output (信息性; 补写 metadata 时原样保留)
     std::vector<int> segs;
 };
+
+std::vector<Meta> CP_ms; // 链上各点的 metadata (本请求的 plan 一部分, 有效前缀内有值; 补写 state 时重拼 metadata 用)
 
 bool meta_read(const char* dir, Meta& m) { // 读 dir/metadata.txt; 完整 (末行 END) 且模型一致才有效
     char p[2600];
@@ -273,6 +279,7 @@ bool meta_read(const char* dir, Meta& m) { // 读 dir/metadata.txt; 完整 (末�
     };
     if (!num("\nstart=", m.start) || !num("\nend=", m.end) || !num("\nswa_rows=", m.swa) || !num("\nkv_segments=", m.n_segs)) return false;
     if (m.end <= m.start || (m.swa != 0 && m.swa != std::min(m.end, C_WIN))) return false; // swa_rows: 0 = 本点没写窗口块, 否则是完整窗口 min(end, 128)
+    m.out = strstr(buf.data(), "\ntype=output\n") != nullptr;
     const char* q = parse_int(strstr(buf.data(), "\nkv_segments=") + 13, m.n_segs);
     if (m.n_segs <= 0 || m.n_segs > 1 << 20) return false;
     int tot = 0;
@@ -311,7 +318,7 @@ std::string make_meta(const uint8_t* key, const char* type, int start, int end, 
 // ---------------- 写盘线程 (纯文件 IO) ----------------
 
 void rm_point(const char* dir) { // 删掉缓存点目录里已知的文件 (覆盖失效点用)
-    const char* fs[] = {"metadata.txt", "kvcache.bin"};
+    const char* fs[] = {"metadata.txt", "kvcache.bin", "state.bin"};
     char p[2600];
     for (const char* f : fs) {
         snprintf(p, sizeof(p), "%s/%s", dir, f);
@@ -338,9 +345,10 @@ void writer_loop() {
                 mkdirs(d.c_str());
                 rm_point(d.c_str());
             }
-            int fd = open(j.path.c_str(), O_WRONLY | O_CREAT | O_DIRECT | O_CLOEXEC | (j.trunc ? O_TRUNC : 0), 0644);
+            int tr = j.trunc || j.off == 0 ? O_TRUNC : 0; // off=0 = 从头写该文件, 顺带截掉可能存在的残余 (如补写 state.bin 覆盖残缺旧文件)
+            int fd = open(j.path.c_str(), O_WRONLY | O_CREAT | O_DIRECT | O_CLOEXEC | tr, 0644);
             if (fd < 0) { // 目录可能不支持 O_DIRECT, 退回普通写
-                fd = open(j.path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | (j.trunc ? O_TRUNC : 0), 0644);
+                fd = open(j.path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC | tr, 0644);
             }
             ok = fd >= 0 && write_all(fd, j.buf, j.bytes, j.off);
             if (fd >= 0) close(fd);
@@ -459,7 +467,7 @@ void scatter_swa(int b, int nw, const uint8_t* buf) { // gather_swa 的反向 (�
     plane(G_cvs, C_VS);
 }
 
-// 把 [a, b) 按 SUB_TOK 切成若干子段拷出并入队 (追加到 path 的 off 处, off 初始为 SWA_RESERVE); segs 记录子段长度
+// 把 [a, b) 按 SUB_TOK 切成若干子段拷出并入队 (追加到 path 的 off 处); segs 记录子段长度
 // first_trunc: 第一个子段是本点的第一个块 (输出点), 带 trunc 建目录并重置写盘线程的 point_ok (输入点的第一个块是 put_swa)
 void put_range(const std::string& path, int a, int b, uint64_t& off, std::vector<int>& segs, bool first_trunc) {
     for (int s = a; s < b; s += SUB_TOK) {
@@ -481,14 +489,14 @@ void put_range(const std::string& path, int a, int b, uint64_t& off, std::vector
     }
 }
 
-void put_swa(const std::string& path, int b, int nw, bool trunc) { // 窗口块拷出并入队 (写 off=0 的预留区); trunc = 本点第一个块 (建目录清旧文件)
+void put_swa(const std::string& dir, int b, int nw, bool trunc) { // 窗口块拷出并入队 (写 <dir>/state.bin 整个文件); trunc = 本点第一个块 (建目录清旧文件)
     size_t bytes = al((size_t)nw * swa_rowb());
     uint8_t* buf = (uint8_t*)aligned_alloc(AL, bytes);
     memset(buf + (size_t)nw * swa_rowb(), 0, bytes - (size_t)nw * swa_rowb());
     gather_swa(b, nw, buf);
     Job j;
     j.kind = 0;
-    j.path = path;
+    j.path = dir + "/state.bin";
     j.buf = buf;
     j.bytes = bytes;
     j.off = 0;
@@ -496,21 +504,39 @@ void put_swa(const std::string& path, int b, int nw, bool trunc) { // 窗口块�
     enqueue(std::move(j));
 }
 
-bool load_point(const char* dir, const Meta& m, bool with_win) { // 读 kvcache.bin 上传 GPU: 所有块一次性入队并行读, 本线程按块序边完成边 h2d (读/传流水); 失败返回 false
+bool state_ok(const uint8_t* key, int nw) { // 该点的 state.bin 实际存在且大小正确 (窗口块可被外部删掉省盘, 删了就不能当命中终点)
+    char dir[2304], p[2600];
+    key_dir(key, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/state.bin", dir);
+    struct stat st;
+    return nw > 0 && stat(p, &st) == 0 && st.st_size == (int64_t)al((size_t)nw * swa_rowb());
+}
+
+bool load_point(const char* dir, const Meta& m, bool with_win) { // 读 kvcache.bin (+ 终点的 state.bin) 上传 GPU: 所有块一次性入队并行读, 本线程按块序边完成边 h2d (读/传流水); 失败返回 false
     char p[2600];
     snprintf(p, sizeof(p), "%s/kvcache.bin", dir);
     int fd = open(p, O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (fd < 0) fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
+    int sfd = -1;
+    if (with_win && m.swa) { // 窗口块只在命中终点读; 终点是按 state.bin 存在挑的, 这里打不开只剩删除竞态, 走整体放弃
+        snprintf(p, sizeof(p), "%s/state.bin", dir);
+        sfd = open(p, O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (sfd < 0) sfd = open(p, O_RDONLY | O_CLOEXEC);
+        if (sfd < 0) {
+            close(fd);
+            return false;
+        }
+    }
     struct Chunk { int kind, t, len; size_t a, b; }; // 消费侧块描述: kind 1 = SWA 窗口整块, 0 = 子段行区间 + 段内字节范围
     std::vector<Chunk> cks;
     std::vector<RdTask> ts;
-    if (with_win && m.swa) { // 窗口块只在命中终点读 (完整窗口, 一个任务 ~21MB 不切); 其它点即使有也不读 (会被终点的覆盖)
+    if (sfd >= 0) { // 完整窗口一个任务 (~21MB 不切)
         size_t swab = al((size_t)m.swa * swa_rowb());
         cks.push_back({1, m.end, m.swa, 0, swab});
-        ts.push_back({fd, swab, 0, 0});
+        ts.push_back({sfd, swab, 0, 0});
     }
-    uint64_t off = SWA_RESERVE;
+    uint64_t off = 0;
     int t = m.start;
     for (int len : m.segs) {
         size_t bytes = al((size_t)len * tok_bytes());
@@ -548,6 +574,7 @@ bool load_point(const char* dir, const Meta& m, bool with_win) { // 读 kvcache.
         G_rd_cv.notify_all();
     }
     close(fd);
+    if (sfd >= 0) close(sfd);
     if (ok) { // mtime 改为现在 (以后的清理按它判断)
         snprintf(p, sizeof(p), "%s/metadata.txt", dir);
         utimensat(AT_FDCWD, p, nullptr, 0);
@@ -586,7 +613,7 @@ int cache_begin(const int* toks, int n, int n_cp, const int* pos, const uint8_t*
     CP_next = 0;
     CP_prompt = n;
     CP_outmark = 0;
-    CP_outoff = SWA_RESERVE;
+    CP_outoff = 0;
     CP_outsegs.clear();
     CP_outtmp[0] = 0;
     {
@@ -601,27 +628,30 @@ int cache_begin(const int* toks, int n, int n_cp, const int* pos, const uint8_t*
     CP_exist.assign(n_cp, 0);
     CP_win.assign(n_cp, 0);
     char dir[2304];
-    std::vector<Meta> ms(n_cp);
+    CP_ms.assign(n_cp, Meta());
     int h0 = 0; // 链上从头连续有效 (meta 完整 + 链位置匹配) 的点数
     for (; h0 < n_cp; h0++) {
         key_dir(&CP_key[(size_t)h0 * 32], dir, sizeof(dir));
-        if (!meta_read(dir, ms[h0]) || ms[h0].start != (h0 ? CP_pos[h0 - 1] : 0) || ms[h0].end != CP_pos[h0]) break;
+        if (!meta_read(dir, CP_ms[h0]) || CP_ms[h0].start != (h0 ? CP_pos[h0 - 1] : 0) || CP_ms[h0].end != CP_pos[h0]) break;
     }
-    int h = h0; // 命中点数: 有效前缀内从后往前第一个自身有窗口块的点 (KV 每点都有, 窗口块是稀疏的; 第一个点写入时恒有窗口, 所以 h0 > 0 时 h >= 1)
-    while (h > 0 && !ms[h - 1].swa) h--;
+    int h = h0; // 命中点数: 有效前缀内从后往前第一个 state.bin 实际存在的点 (不只看 metadata: 窗口块可被外部删掉省盘; KV 每点都有)
+    while (h > 0 && !(CP_ms[h - 1].swa && state_ok(&CP_key[(size_t)(h - 1) * 32], CP_ms[h - 1].swa))) h--;
     for (int i = 0; i < h; i++) { // 加载 [0, h): KV 全加载, 窗口块只加载终点; 中途失败放弃整个命中 (全部重写, 已加载的行会被 prefill 覆盖)
         key_dir(&CP_key[(size_t)i * 32], dir, sizeof(dir));
-        if (!load_point(dir, ms[i], i == h - 1)) {
+        if (!load_point(dir, CP_ms[i], i == h - 1)) {
             h = h0 = 0;
             break;
         }
     }
-    for (int i = 0; i < h0; i++) CP_exist[i] = 1; // 盘上有效的点不重写也不补窗口 (命中点之后的也是)
-    int last = 0; // 最后一个有窗口块的位置 (含盘上已存在的)
+    for (int i = 0; i < h0; i++) CP_exist[i] = 1; // 盘上有效的点 KV/metadata 不重写 (命中点之后的也是); 缺 state 时按下面的 plan 只补 state.bin
+    int last = 0; // 最后一个窗口块实际在盘的位置
     for (int i = 0; i < n_cp; i++) { // 窗口块写入 plan (qwen plan_states 同款): 1024 块内第一个点写; 最后一个输入点距上个有窗口的点 >= 256 也写
-        bool on_disk = i < h0 && ms[i].swa > 0;
+        bool on_disk = i < h0 && CP_ms[i].swa > 0 && state_ok(&CP_key[(size_t)i * 32], CP_ms[i].swa);
         bool first = !i || (CP_pos[i - 1] - 1) / WIN_BLK != (CP_pos[i] - 1) / WIN_BLK;
-        CP_win[i] = !CP_exist[i] && (first || (i == n_cp - 1 && CP_pos[i] - last >= WIN_MIN));
+        bool rule = first || (i == n_cp - 1 && CP_pos[i] - last >= WIN_MIN);
+        // 规则选中而盘上缺 state 的都写: 新点随 KV 一起写, 已存在的点只补 state.bin (被外部删掉后的恢复);
+        // 命中点之前的点除外 (它们的 KV 从盘加载, 窗口行不在环形槽里, 等下次命中回退到更早时自然补上)
+        CP_win[i] = rule && !on_disk && i >= h;
         if (CP_win[i] || on_disk) last = CP_pos[i];
     }
     CP_last_win = last;
@@ -636,13 +666,27 @@ int cache_begin(const int* toks, int n, int n_cp, const int* pos, const uint8_t*
 void cache_crossed(int watermark) { // prefill 每个 chunk 对后调用: 把已算完的输入点拷出入队 (环形余量保证窗口行此刻还在槽里, 见文件头)
     while (CP_next < CP_n && CP_pos[CP_next] <= watermark) {
         int i = CP_next++;
-        if (CP_exist[i]) continue;
+        if (CP_exist[i]) {
+            if (!CP_win[i]) continue;
+            char dir[2304]; // 只补 state.bin (被外部删掉后的恢复), kvcache.bin 不动; 不带 trunc (trunc 会清掉整个点), 文件自身由写盘线程按 off=0 截断
+            key_dir(&CP_key[(size_t)i * 32], dir, sizeof(dir));
+            int b = CP_pos[i], nw = std::min(b, C_WIN);
+            put_swa(dir, b, nw, false);
+            if (CP_ms[i].swa != nw) { // 原本没写过窗口的点 (swa_rows=0): metadata 的 swa_rows 要跟上 (读取端按它校验大小), 其余字段原样重拼
+                Job j;
+                j.kind = 1;
+                j.path = dir;
+                j.meta = make_meta(&CP_key[(size_t)i * 32], CP_ms[i].out ? "output" : "prompt", CP_ms[i].start, CP_ms[i].end, CP_ms[i].segs, i, nw);
+                enqueue(std::move(j));
+            }
+            continue;
+        }
         char dir[2304];
         key_dir(&CP_key[(size_t)i * 32], dir, sizeof(dir));
         std::string kv = std::string(dir) + "/kvcache.bin";
         int a = i ? CP_pos[i - 1] : 0, b = CP_pos[i];
-        if (CP_win[i]) put_swa(kv, b, std::min(b, C_WIN), true); // 本点要写窗口块 (完整窗口, 可跨段伸进更早/命中区); 第一个块: trunc 建目录清旧文件
-        uint64_t off = SWA_RESERVE;
+        if (CP_win[i]) put_swa(dir, b, std::min(b, C_WIN), true); // 本点要写窗口块 (完整窗口, 可跨段伸进更早/命中区); 第一个块: trunc 建目录清旧文件
+        uint64_t off = 0;
         std::vector<int> segs;
         put_range(kv, a, b, off, segs, !CP_win[i]); // 没有窗口块时首个子段兼任 trunc
         Job j;
@@ -667,7 +711,7 @@ void cache_out_flush(int p, bool force) { // decode 中定期调用: 追加输�
         snprintf(CP_outtmp, sizeof(CP_outtmp), "%s/tmp/out_%u", G_cdir, G_cout_seq++);
         mkdirs(CP_outtmp);
     }
-    put_range(std::string(CP_outtmp) + "/kvcache.bin", CP_outmark, p, CP_outoff, CP_outsegs, CP_outoff == SWA_RESERVE);
+    put_range(std::string(CP_outtmp) + "/kvcache.bin", CP_outmark, p, CP_outoff, CP_outsegs, CP_outoff == 0);
     CP_outmark = p;
 }
 
@@ -692,7 +736,7 @@ void cache_finish(const int* out, int n_out, int p) {
             bool first = (CP_pos[CP_n - 1] - 1) / WIN_BLK != (p - 1) / WIN_BLK; // 输出点窗口块规则 (qwen 同款): 跨进新 1024 块, 或距上一个有窗口的点 >= 256
             bool w_win = first || p - CP_last_win >= WIN_MIN;
             cache_out_flush(p, true);
-            if (w_win) put_swa(std::string(CP_outtmp) + "/kvcache.bin", p, std::min(p, C_WIN), false); // 末尾完整窗口永远是最新写入, 槽内必然有效
+            if (w_win) put_swa(CP_outtmp, p, std::min(p, C_WIN), false); // 末尾完整窗口永远是最新写入, 槽内必然有效
             Job j;
             j.kind = 1;
             j.path = CP_outtmp;
