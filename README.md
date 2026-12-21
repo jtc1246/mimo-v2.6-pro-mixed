@@ -2,7 +2,7 @@
 
 MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注意力/KV/dense/embed/lm_head) + 4x Atlas 300I Duo 共 8x 310P3 (全部 384 个路由专家 **W2A8 affine** 张量并行)。自研引擎, 不依赖推理框架, 架构移植自 [glm5.3-mixed](https://github.com/jtc1246/glm5.3-mixed)。
 
-权重 = 自包含量化 checkpoint `mimo_int2_aff_v1` (318GB, 专家 2.625 bpw = 2bit 码 + s fp16@g128 + b fp16@g32; 注意力/dense q4_K, embed q4_K, lm_head q6_K; 格式见 mimo_quant/quant_format.md)。磁盘文件只读, 全部格式转换在加载期。
+权重 = 自包含量化 checkpoint `mimo_int2_aff_v1` (318GB, 专家 2.625 bpw = 2bit 码 + s fp16@g128 + b fp16@g32; 注意力/dense q4_K, embed q4_K, lm_head q6_K)。checkpoint 已上传 HF: [jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4](https://huggingface.co/jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4), 逐比特格式定义见其 [quant_format.md](https://huggingface.co/jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4/blob/main/quant_format.md), 量化管线代码与 sha256 校验清单也在该仓库。磁盘文件只读, 全部格式转换在加载期。
 
 ## 当前状态
 
@@ -56,7 +56,7 @@ MIMO_CTX=131072 python -u -c "import mimo; mimo.init(); ..."   # ctypes 包装�
 python -u server.py --port 8002 --cache-dir ../mimo_cache      # OpenAI 兼容服务 (见 docs/server.md; 仓库根的 start.sh 是本人本地启动脚本)
 ```
 
-环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/mimo_int2_final), `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解), `MIMO_DEC_FUSE=0` (关闭浅 ctx 融合单遍注意力, 回退 rope+attn+mrg 三连), `MIMO_L2PF=0` (关闭 NPU 等待窗的下一层权重 L2 预取)。
+环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/mimo_int2_final) 与 `MIMO_DIR` (官方 HF 仓库目录: tokenizer + modeling + 多模态塔权重, 默认 /mnt/tmp/mimo_v26_pro_mopd) — 两个默认值都是本人本机路径, 其它环境请自行设置; `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解), `MIMO_DEC_FUSE=0` (关闭浅 ctx 融合单遍注意力, 回退 rope+attn+mrg 三连), `MIMO_L2PF=0` (关闭 NPU 等待窗的下一层权重 L2 预取)。
 
 ## 设备分工与显存/容量账
 
@@ -66,6 +66,7 @@ python -u server.py --port 8002 --cache-dir ../mimo_cache      # OpenAI 兼容�
 
 ## 目录
 
+- `docs/` — [impl.md](docs/impl.md) (引擎实现: 权重加载、decode/prefill 路径、kernel、环境变量), [server.md](docs/server.md) (OpenAI 兼容服务: API、函数调用、多模态、缓存), [custom_sampler.md](docs/custom_sampler.md) (自定义采样); `notes/` — [attn_split_infeasible.md](notes/attn_split_infeasible.md) (注意力拆分上 NPU 的判死记录)
 - `src/` — `mimo.cpp` (host 主体 + 采样 + 生成队列) + `kernels.cu` (CUDA: q4_K/Q8_0 gemv, GQA+SWA+sink flash-decoding 注意力, rope, W2 affine 回退 gemv) + `kernels_mimo_npu.cpp` (Ascend C: W2A8 affine gu/down + doorbell) + `npu.h` (8 芯调度 + 加载期 repack) + `repack_w2.h` + `bar.h` + `cu.h`; `compile.sh` 一键编译 `libmimo.so` (需 CANN_HOME + conda env local_llm 的 nvcc)
 - `mimo.py` — ctypes 包装 (init/step/step_dbg/kvrow/route + generate 生成队列); `mimo_tok.py` — 自实现 tokenizer; `server.py` — OpenAI 兼容服务 ([docs/server.md](docs/server.md)); `mimo_mm.py` — 多模态编码 (官方三塔 + 预处理 + 媒体缓存); `tools/` — 静态 ffmpeg (`get_ffmpeg.sh` 从本仓库 [release](https://github.com/jtc1246/mimo-v2.6-pro-mixed/releases/tag/ffmpeg) 下载, 二进制不进 git); python 依赖见 `requirements.txt` (与 glm/qwen 同一 conda 环境)
 - `tests/` — `ref_dump.py` (官方 modeling + checkpoint 的逐层参考 dump, conda env quant, 支持 --force-route 同路由对照) + `test_layer.py` (引擎逐层对照) + `test_gen.py` (贪心生成 vs generate_final 历史输出) + `npu_w2moe/` (NPU 单芯专家链单测 + 压测) + server 测试 (`test_tok.py` / `test_template.py` / `test_continue.py` / `test_tokdb.py` / `test_asis.py` / `test_sample.py` / `test_prefix_cache.py` / `test_server.py`, 见 docs/server.md 第 5 节) + `bench_api.py` (上面性能测试的客户端)

@@ -572,7 +572,7 @@ extern "C" __global__ __aicore__ void k_gemm_w2sp(GM_ADDR w, GM_ADDR tbl, GM_ADD
     db_done(flags, done_seq);
 }
 
-// ==================== prefill 批量专家 FFN (chunk T<=1024, fp16) ====================
+// ==================== prefill 批量专家 FFN (chunk T<=4096 = PF_T, fp16) ====================
 // 移植 glm5.3-mixed k_pf_gu/k_pf_down (阶段结构/事件/x打包/hp池/写出完全同构), 反量化换 W2 affine: w = u*s + b (half 域)
 // gu 包字节 (repack_w2): fractal (t,ni) 字节 32r+2n+p = Σ_gi crumb(组 4sp+gi, k=t*32+p*16+r)<<2gi
 //   组 g=4sp+gi 的 fp16 B fractal ki = 2t+p (8 ki/组, k=ki*16+r); 平面 (gi,p) And 掩码 (0x0003/0x0300)<<2gi, 值 = u*4^gi*256^p

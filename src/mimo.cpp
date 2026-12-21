@@ -1,5 +1,5 @@
-// MiMo V2.6 Pro 混合推理引擎 (里程碑1: GPU 单设备 decode + 专家盘上流式, 正确性优先), extern "C" 给 python ctypes 调用
-// 权重 = 自包含量化 checkpoint mimo_int2_aff_v1 (safetensors, 格式见 mimo_quant/quant_format.md), 全部格式转换在加载期, 磁盘只读
+// MiMo V2.6 Pro 混合推理引擎 (GPU + 8x NPU: decode/prefill/采样/生成队列; MIMO_NPU=0 回退 GPU 单设备 + 专家盘上流式), extern "C" 给 python ctypes 调用
+// 权重 = 自包含量化 checkpoint mimo_int2_aff_v1 (safetensors, 格式见 HF 仓库 jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4 的 quant_format.md), 全部格式转换在加载期, 磁盘只读
 #include <algorithm>
 #include <atomic>
 #include <chrono>

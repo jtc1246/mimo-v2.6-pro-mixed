@@ -12,7 +12,7 @@ import mimo_tok
 ap = argparse.ArgumentParser()
 ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"))
 ap.add_argument("--n", type=int, default=1200)
-ap.add_argument("--corpus", default="/root/local_llm/qwen_quant/imatrix_calib.txt")
+ap.add_argument("--corpus", default="/root/local_llm/qwen_quant/imatrix_calib.txt")  # 默认是本人本机的语料文件 (仓库外); 任意真实长文本都可以, 用 --corpus 指定
 ag = ap.parse_args()
 
 mimo_tok.load(f"{ag.repo}/tokenizer.json")

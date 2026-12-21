@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 端到端贪心生成对照: 引擎 vs generate_final.py 的历史输出 (mimo_quant/gen_full.log, bf16 官方 modeling 同一 checkpoint)
+# 端到端贪心生成对照: 引擎 vs 量化管线 generate_final.py 的历史输出 (bf16 官方 modeling, 同一 checkpoint; 期望输出已内嵌下方 prompts, 原始 log 在本机未入库, 该脚本在 HF checkpoint 仓库的 quant_pipeline/ 下)
 # 两实现精度路径不同, 贪心序列可能在某步分叉; 看前缀一致长度与文本质量
 # 用法 (conda env quant, 需要 tokenizer): MIMO_CTX=4096 python -u test_gen.py [--max-new 60]
 import argparse

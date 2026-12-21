@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # 参考侧 dump (对照基准): 官方 modeling + 自包含量化 checkpoint, 单 prompt 整段 teacher-forced prefill
 # 捕获每层后的 hidden (全部位置)、每层路由 topk、全部层 KV cache、最后位置 logits -> npz
-# 机制取自 mimo_quant/generate_final.py (StReader / q4k·q6k 解码 / 选择性读专家 / 官方 DecoderLayer meta 加载)
+# 机制取自量化管线的 generate_final.py (StReader / q4k·q6k 解码 / 选择性读专家 / 官方 DecoderLayer meta 加载; 该脚本已随 checkpoint 上传: HF 仓库 jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4 的 quant_pipeline/)
 # 用法 (conda env quant): python -u ref_dump.py [--text ...] [--out ref_dump.npz]
 import argparse
 import json
@@ -18,7 +18,7 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--ckpt", default="/mnt/tmp/mimo_int2_final")
+ap.add_argument("--ckpt", default="/mnt/tmp/mimo_int2_final")  # 默认是本人本机路径 (同 MIMO_MODELS 的默认), 其它环境用 --ckpt 指定
 ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"))
 ap.add_argument("--text", default="人工智能的发展历史可以追溯到 20 世纪")
 ap.add_argument("--text-file", default="", help="从文件读长文本 (覆盖 --text)")
@@ -30,7 +30,7 @@ ag = ap.parse_args()
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
 
-sys.path.insert(0, "/root/local_llm/glm5.3-mixed/vendor")
+sys.path.insert(0, "/root/local_llm/glm5.3-mixed/vendor")  # 本人本机路径: glm5.3-mixed 仓库的 vendor/ (gguf-py, q4_K/q6_K 解码); 其它环境 clone https://github.com/jtc1246/glm5.3-mixed 后改成其 vendor 路径
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
