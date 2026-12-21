@@ -4,6 +4,8 @@ MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注�
 
 权重 = 自包含量化 checkpoint `mimo_int2_aff_v1` (318GB, 专家 2.625 bpw = 2bit 码 + s fp16@g128 + b fp16@g32; 注意力/dense q4_K, embed q4_K, lm_head q6_K)。checkpoint 已上传 HF: [jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4](https://huggingface.co/jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4), 逐比特格式定义见其 [quant_format.md](https://huggingface.co/jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4/blob/main/quant_format.md), 量化管线代码与 sha256 校验清单也在该仓库。磁盘文件只读, 全部格式转换在加载期。
 
+另需官方 [XiaomiMiMo/MiMo-V2.6-Pro-MOPD](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-MOPD) 仓库的部分文件 (目录由 `MIMO_DIR` / `--hf-dir` 指定, 不需要整包 1T+): 纯文本 (服务加 `--no-multimodal`) 只要 `tokenizer.json`; 多模态 (图片/视频/音频, 服务默认开) 另需 `config.json`、`modeling_mimo_v2.py`、`configuration_mimo_v2.py`、`model.safetensors.index.json`、塔权重所在的两个非专家分片 `model_pp0_ep0_shard0.safetensors` (34.4GB) + `model_pp0_ep0_shard1.safetensors` (2.0GB) (塔本身 ~3GB, 但按分片读取) 和 `audio_tokenizer/` 整个目录 (config.json + model.safetensors, 1.9GB); 部分测试 (AutoTokenizer / 官方模板对照) 还要 tokenizer 全套 (`vocab.json` / `merges.txt` / `tokenizer_config.json` / `chat_template.jinja`)。
+
 ## 当前状态
 
 - ✅ decode 端到端 (GPU + 8 芯 NPU): 浅 ctx **~24 ms/token (41.5 tok/s, API 实测)**, 960k 处 45ms (22.1 tok/s); 内核口径浅 23.2ms (融合单遍浅 ctx 注意力 + NPU 等待窗 L2 预取下一层权重后), 相位分解用 MIMO_PROF=1
