@@ -35,8 +35,22 @@ _lib.mimo_wasm_out.argtypes = [ctypes.c_int, ctypes.c_void_p]
 _lib.mimo_wasm_out.restype = ctypes.c_int64
 _lib.mimo_cache_init.argtypes = [ctypes.c_char_p]
 
+CACHE_DIR_VER = "2" # 缓存目录格式版本 (<dir>/version 文件): 2 = SWA 窗口块独立 state.bin; 1 (无 version 文件) = 旧的 kvcache.bin 头部预留区格式。以后每次改动盘上布局必须递增
+
 def init(path=None, gpu=0, cache_dir=None):
     # cache_dir: 磁盘前缀缓存目录 (调用方已检查并加锁), None 不启用
+    if cache_dir is not None: # 加载权重之前先校验目录格式版本: 不一致直接退出 (新旧格式混用会把旧条目按错误偏移加载成垃圾 KV); 全新目录自动写入版本文件
+        vf = os.path.join(cache_dir, "version")
+        if os.path.isfile(vf):
+            v = open(vf).read().strip()
+            if v != CACHE_DIR_VER:
+                print(f"❌ 缓存目录 {cache_dir} 格式版本 {v!r} 与当前引擎 {CACHE_DIR_VER!r} 不一致, 不可混用, 请删掉该目录或换一个目录", file=sys.stderr, flush=True)
+                os._exit(1)
+        elif any(len(x) == 2 and os.path.isdir(os.path.join(cache_dir, x)) and all(c in "0123456789abcdef" for c in x) for x in os.listdir(cache_dir)):
+            print(f"❌ 缓存目录 {cache_dir} 已有缓存条目但没有 version 文件 (引入版本号之前的旧格式), 不可混用, 请删掉该目录或换一个目录", file=sys.stderr, flush=True)
+            os._exit(1)
+        else:
+            open(vf, "w").write(CACHE_DIR_VER + "\n")
     path = path or os.environ.get("MIMO_MODELS", "/mnt/tmp/mimo_int2_final")
     _lib.mimo_init(path.encode(), gpu)
     if cache_dir is not None:
