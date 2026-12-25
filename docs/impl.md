@@ -39,7 +39,7 @@ W2 affine 语义 (checkpoint w = u·s + b, u∈0..3): 零点全由 b 吸收; Σu
 
 | 变量 | 作用 |
 |---|---|
-| MIMO_MODELS | checkpoint 目录 (默认 /mnt/tmp/mimo_int2_final, 本人本机路径) |
+| MIMO_MODELS | checkpoint 目录 (默认 /mnt/tmp/v2/mimo_int2_final, 本人本机路径) |
 | MIMO_DIR | python 侧: 官方 HF 仓库目录 (tokenizer/modeling/多模态塔, 默认 /mnt/tmp/mimo_v26_pro_mopd, 本人本机路径) |
 | MIMO_CTX | 全注意力层 KV 容量 tokens (默认 1048576 = 模型原生上限) |
 | MIMO_NPU=0 | 回退纯 GPU + 专家盘上流式 (~1.2s/token, A/B 用) |

@@ -193,7 +193,8 @@ void load_all(const int* fds, const uint64_t* eoff) {
                 uint64_t a = span * t / 8 & ~4095ull, b = t == 7 ? span : (span * (t + 1) / 8 & ~4095ull);
                 for (uint64_t got = a; got < b;) {
                     ssize_t r = pread(fd, dst + got, b - got, emin[m] + got);
-                    if (r <= 0) { fprintf(stderr, "❌ pread 层 %d 专家区\n", m + 1); _Exit(1); }
+                    if (r == 0) break; // v2 布局: 专家区就是文件末尾, emax 的 4096 对齐尾巴可越过 EOF, 该段不会被 pack 使用
+                    if (r < 0) { fprintf(stderr, "❌ pread 层 %d 专家区\n", m + 1); _Exit(1); }
                     got += r;
                 }
             });

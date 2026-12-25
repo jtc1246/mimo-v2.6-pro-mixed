@@ -51,7 +51,7 @@ def init(path=None, gpu=0, cache_dir=None):
             os._exit(1)
         else:
             open(vf, "w").write(CACHE_DIR_VER + "\n")
-    path = path or os.environ.get("MIMO_MODELS", "/mnt/tmp/mimo_int2_final")
+    path = path or os.environ.get("MIMO_MODELS", "/mnt/tmp/v2/mimo_int2_final")
     _lib.mimo_init(path.encode(), gpu)
     if cache_dir is not None:
         _lib.mimo_cache_init(cache_dir.encode())

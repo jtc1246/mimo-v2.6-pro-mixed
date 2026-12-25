@@ -1,5 +1,6 @@
 // MiMo V2.6 Pro 混合推理引擎 (GPU + 8x NPU: decode/prefill/采样/生成队列; MIMO_NPU=0 回退 GPU 单设备 + 专家盘上流式), extern "C" 给 python ctypes 调用
-// 权重 = 自包含量化 checkpoint mimo_int2_aff_v1 (safetensors, 格式见 HF 仓库 jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4 的 quant_format.md), 全部格式转换在加载期, 磁盘只读
+// 权重 = 自包含量化 checkpoint mimo_int2_aff_v2 (safetensors, 格式见 HF 仓库 jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4 的 quant_format.md), 全部格式转换在加载期, 磁盘只读
+// v2 布局: 顶层仅 format.json, cuda/{shared,layer_NN}.safetensors = 非专家张量, npu_experts/layer_NN.safetensors = experts.* (层00无); 张量名与编码同 v1
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -526,7 +527,7 @@ void mimo_init(const char* dir, int gpu) {
     G_prof_lv = getenv("MIMO_PROF") ? atoi(getenv("MIMO_PROF")) : 0;
     double t0 = now_s();
     { // shared: embed q4k 原样常驻 + lm_head q6k -> f16 -> Q8_0 重排 + model.norm
-        St st = st_open(G_dir + "/shared.safetensors");
+        St st = st_open(G_dir + "/cuda/shared.safetensors");
         auto e = st_ent(st, "embed_tokens.q4k", (uint64_t)VOCAB * RB_D);
         G_embed = Cu::alloc(e.second);
         load_dev(st.fd, e.first, e.second, G_embed);
@@ -562,9 +563,9 @@ void mimo_init(const char* dir, int gpu) {
     double t1 = now_s();
     for (int L = 0; L < N_LAYER; L++) {
         char p[512];
-        snprintf(p, sizeof(p), "%s/layer_%02d.safetensors", G_dir.c_str(), L);
+        snprintf(p, sizeof(p), "%s/cuda/layer_%02d.safetensors", G_dir.c_str(), L);
         St st = st_open(p);
-        G_lfd[L] = st.fd;
+        G_lfd[L] = -1; // v2: 专家流式读的常驻 fd 指向 npu_experts 文件 (层0无), cuda 文件加载完即关
         auto qkv = st_ent(st, "self_attn.qkv_proj.q4k", QKV_B);
         load_dev(st.fd, qkv.first, QKV_B, G_qkvw + QKV_B * L);
         auto ow = st_ent(st, "self_attn.o_proj.q4k", O_B);
@@ -597,6 +598,9 @@ void mimo_init(const char* dir, int gpu) {
             Cu::sync();
             auto gb = st_ent(st, "mlp.gate.e_score_correction_bias", N_EXP * 4);
             read_all(st.fd, gb.first, G_bias.data() + (uint64_t)m * N_EXP, N_EXP * 4);
+            snprintf(p, sizeof(p), "%s/npu_experts/layer_%02d.safetensors", G_dir.c_str(), L);
+            St ste = st_open(p);
+            G_lfd[L] = ste.fd;
             char nm[96];
             const char* mats[3] = {"gate_proj", "up_proj", "down_proj"};
             const uint64_t lens[3] = {SEG_U2, SEG_S, SEG_B};
@@ -605,9 +609,10 @@ void mimo_init(const char* dir, int gpu) {
                 for (int mi = 0; mi < 3; mi++)
                     for (int si = 0; si < 3; si++) {
                         snprintf(nm, sizeof(nm), "experts.%d.%s.%s", e, mats[mi], sufs[si]);
-                        G_eoff[(((uint64_t)m * N_EXP + e) * 3 + mi) * 3 + si] = st_ent(st, nm, lens[si]).first;
+                        G_eoff[(((uint64_t)m * N_EXP + e) * 3 + mi) * 3 + si] = st_ent(ste, nm, lens[si]).first;
                     }
         }
+        close(st.fd); // v2: cuda 层文件加载完即关
         if (L % 10 == 0) fprintf(stderr, "\rℹ️ 层 %d/%d 加载", L, N_LAYER);
     }
     fprintf(stderr, "\rℹ️ 70 层注意力/norm/路由加载完成 (%.1fs)\n", now_s() - t1);
@@ -1251,7 +1256,7 @@ int64_t mimo_wasm_out(int idx, uint8_t* dst) { // 自定义采样的输出: 第 
 void mimo_cache_init(const char* dir) { // mimo_init 之后调用; 模型标识 = 权重目录名 + shared 权重字节数 (换权重/量化需要换缓存目录)
     char tag[320];
     struct stat st = {};
-    stat((G_dir + "/shared.safetensors").c_str(), &st);
+    stat((G_dir + "/cuda/shared.safetensors").c_str(), &st);
     string base = G_dir.substr(G_dir.find_last_of('/') + 1);
     snprintf(tag, sizeof(tag), "mimo-v26-mixed %s shared=%lld kv=q8_0 v1", base.c_str(), (long long)st.st_size);
     Cache::cache_init(dir, tag, G_kq, G_ks, G_vq, G_vs, G_kvoff, IS_SWA, N_LAYER, WIN, SWA_RS, KV_H * HD, (KV_H * HD / 32) * 2, KV_H * VHD, (KV_H * VHD / 32) * 2);

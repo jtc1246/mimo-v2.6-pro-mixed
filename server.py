@@ -746,7 +746,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     global G_args, G_cache_dir, G_mm
     p = argparse.ArgumentParser(description="MiMo V2.6 Pro OpenAI 兼容服务 (NPU+CUDA 混合推理引擎)")
-    p.add_argument("--model-dir", default=os.environ.get("MIMO_MODELS", "/mnt/tmp/mimo_int2_final"), help="引擎权重目录 (mimo_int2_aff_v1 checkpoint)")
+    p.add_argument("--model-dir", default=os.environ.get("MIMO_MODELS", "/mnt/tmp/v2/mimo_int2_final"), help="引擎权重目录 (mimo_int2_aff_v2 checkpoint)")
     p.add_argument("--hf-dir", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"), help="官方 HF 仓库目录 (tokenizer + modeling + 多模态塔权重)")
     p.add_argument("--tokenizer", default=None, help="tokenizer.json 路径, 默认 <hf-dir>/tokenizer.json")
     p.add_argument("--host", default="0.0.0.0")
