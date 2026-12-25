@@ -32,7 +32,8 @@ std::vector<uint8_t*> G_wins; // 全部已映射窗口基址
 
 bool open_map() { // 映射全部华为 NPU (vendor 0x19e5) 的 8GB resource4
     DIR* d = opendir("/sys/bus/pci/devices");
-    if (!d) return false;
+    if (!d) { fprintf(stderr, "ℹ️ BAR: 打不开 /sys/bus/pci/devices, doorbell 全走 memcpy\n"); return false; }
+    int nhw = 0; // 发现的华为 NPU PCI 设备数
     char path[320];
     struct dirent* e;
     while ((e = readdir(d)) != nullptr) {
@@ -44,18 +45,24 @@ bool open_map() { // 映射全部华为 NPU (vendor 0x19e5) 的 8GB resource4
         int ok = fscanf(f, "%x", &ven);
         fclose(f);
         if (ok != 1 || ven != 0x19e5) continue;
+        nhw++;
         snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/resource4", e->d_name);
         struct stat st;
-        if (stat(path, &st) != 0 || (size_t)st.st_size != BAR_SZ) continue;
+        if (stat(path, &st) != 0) { fprintf(stderr, "ℹ️ BAR 窗口 %s 无 resource4, 该卡 doorbell 走 memcpy\n", e->d_name); continue; }
+        if ((size_t)st.st_size != BAR_SZ) { // 宿主机重启后 BAR 会回到默认 1GB (需要宿主机重新放开 8GB)
+            fprintf(stderr, "ℹ️ BAR 窗口 %s 大小 %.1fGB != 8GB (宿主机未放开大 BAR), 该卡 doorbell 走 memcpy\n", e->d_name, st.st_size / 1e9);
+            continue;
+        }
         int fd = open(path, O_RDWR);
         if (fd < 0) { fprintf(stderr, "ℹ️ BAR 窗口 %s 无权限 (宿主机未放开), 该卡 doorbell 走 memcpy\n", e->d_name); continue; }
         void* p = mmap(nullptr, BAR_SZ, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         close(fd); // mmap 自持引用
-        if (p == MAP_FAILED) continue;
+        if (p == MAP_FAILED) { fprintf(stderr, "ℹ️ BAR 窗口 %s mmap 失败, 该卡 doorbell 走 memcpy\n", e->d_name); continue; }
         G_wins.push_back((uint8_t*)p);
     }
     closedir(d);
-    if (!G_wins.empty()) fprintf(stderr, "ℹ️ BAR 窗口已映射 %zu 个\n", G_wins.size());
+    if (!G_wins.empty()) fprintf(stderr, "ℹ️ BAR 窗口已映射 %zu 个 (华为 NPU PCI 设备 %d 个)\n", G_wins.size(), nhw);
+    else fprintf(stderr, "ℹ️ BAR 窗口映射 0 个 (华为 NPU PCI 设备 %d 个), doorbell 全走 memcpy\n", nhw);
     return !G_wins.empty();
 }
 
