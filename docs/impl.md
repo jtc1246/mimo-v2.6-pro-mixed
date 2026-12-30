@@ -12,7 +12,7 @@
 
 - shared: embed q4_K 原样常驻 (527MB, k_embed_q4k 按 token 行现场反量化); lm_head q6_K -> GPU 反量化 fp16 -> ggml Q8_0 + 272B 组重排 (1.0GB)
 - 每层: qkv/o q4_K 原样 (10.7GB), norm/sink bf16->f32, 路由 bf16->f32 (651MB), bias f32 host
-- NPU: 逐层读 layer safetensors 的专家区 (O_DIRECT, 双缓冲预取) -> 32 线程 pack 成 8 芯 kernel 布局 (repack_w2.h, 严格 2.625 bpw = 每芯 41.0GB) -> h2d 三段流水; 318GB 共 40-85s (视 page cache)
+- NPU: 逐层读 npu_experts/layer_NN.bin (整个文件即专家区; O_DIRECT, 双缓冲预取) -> 32 线程 pack 成 8 芯 kernel 布局 (repack_w2.h, 严格 2.625 bpw = 每芯 41.0GB) -> h2d 三段流水; 318GB 共 40-85s (视 page cache)
 - KV: Q8_0 四平面 (K 值 [行][8x192] u8 + 块 scale [行][48] fp16; V 同构 1024/32); 全注意力层 (10 个) 全长 MIMO_CTX 行 (默认 1048576), SWA 层 (60 个) 16384 槽环形 (行 = pos & 16383, 窗口 128; 余量保证 prefill 跑满 chunk 和前缀缓存窗口块免截断拷出, 见 src/mimo.cpp 的 SWA_RS 注释); 1M 共 31.2GB
 
 ## 3. decode 路径 (逐 token)
@@ -39,7 +39,7 @@ W2 affine 语义 (checkpoint w = u·s + b, u∈0..3): 零点全由 b 吸收; Σu
 
 | 变量 | 作用 |
 |---|---|
-| MIMO_MODELS | checkpoint 目录 (默认 /mnt/tmp/v2/mimo_int2_final, 本人本机路径) |
+| MIMO_MODELS | checkpoint 目录 (默认 /mnt/tmp/v3_mimo_int2_sccn50_final, 本人本机路径) |
 | MIMO_DIR | python 侧: 官方 HF 仓库目录 (tokenizer/modeling/多模态塔, 默认 /mnt/tmp/mimo_v26_pro_mopd, 本人本机路径) |
 | MIMO_CTX | 全注意力层 KV 容量 tokens (默认 1048576 = 模型原生上限) |
 | MIMO_NPU=0 | 回退纯 GPU + 专家盘上流式 (~1.2s/token, A/B 用) |

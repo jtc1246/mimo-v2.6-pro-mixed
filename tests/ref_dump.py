@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 # 参考侧 dump (对照基准): 官方 modeling + 自包含量化 checkpoint, 单 prompt 整段 teacher-forced prefill
 # 捕获每层后的 hidden (全部位置)、每层路由 topk、全部层 KV cache、最后位置 logits -> npz
-# 机制取自量化管线的 generate_final.py (StReader / q4k·q6k 解码 / 选择性读专家 / 官方 DecoderLayer meta 加载; 该脚本已随 checkpoint 上传: HF 仓库 jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4 的 quant_pipeline/)
+# 机制取自量化管线的 generate_final.py (v3 固定布局 pread / q4k·q6k 解码 / 选择性读专家 / 官方 DecoderLayer meta 加载; 该脚本已随 checkpoint 上传: HF 仓库 jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4 的 quant_pipeline/)
 # 用法 (conda env quant): python -u ref_dump.py [--text ...] [--out ref_dump.npz]
 import argparse
-import json
 import os
-import struct
 import sys
 import time
 import numpy as np
@@ -18,7 +16,7 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--ckpt", default="/mnt/tmp/mimo_int2_final")  # 默认是本人本机路径 (同 MIMO_MODELS 的默认), 其它环境用 --ckpt 指定
+ap.add_argument("--ckpt", default="/mnt/tmp/v3_mimo_int2_sccn50_final")  # 默认是本人本机路径 (同 MIMO_MODELS 的默认), 其它环境用 --ckpt 指定; v3 纯二进制布局
 ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"))
 ap.add_argument("--text", default="人工智能的发展历史可以追溯到 20 世纪")
 ap.add_argument("--text-file", default="", help="从文件读长文本 (覆盖 --text)")
@@ -36,23 +34,52 @@ from gguf import GGMLQuantizationType
 
 torch.set_grad_enabled(False)
 dev = "cuda"
-ST_DTYPE = {"U8": torch.uint8, "F16": torch.float16, "BF16": torch.bfloat16, "F32": torch.float32}
+# v3 纯二进制布局常量 (2bit affine; 固定布局见 checkpoint 内 quant_format.md)
+D, V, QKV_N, O_K, FF_DENSE, N_EXP = 6144, 152576, 27136, 16384, 16384, 384
+RB_D, RB_O = D // 256 * 144, O_K // 256 * 144
+ATTN_LB = QKV_N * RB_D + D * RB_O
+EXP_SEGS, _off = {}, 0  # (矩阵, 后缀) -> (槽内偏移, shape, dtype)
+for _m in ("gate_proj", "up_proj", "down_proj"):
+    for _suf, _shp, _dt in (("u2", (2048, 1536) if _m != "down_proj" else (6144, 512), torch.uint8),
+                            ("s", (2048, 48) if _m != "down_proj" else (6144, 16), torch.float16),
+                            ("b", (2048, 192) if _m != "down_proj" else (6144, 64), torch.float16)):
+        EXP_SEGS[(_m, _suf)] = (_off, _shp, _dt)
+        _off += _shp[0] * _shp[1] * _dt.itemsize
+SLOT_B = _off
 
-class StReader:
-    def __init__(self, path):
-        self.fd = os.open(path, os.O_RDONLY)
-        hlen = struct.unpack("<Q", os.pread(self.fd, 8, 0))[0]
-        self.hdr = json.loads(os.pread(self.fd, hlen, 8))
-        self.hdr.pop("__metadata__", None)
-        self.base = 8 + hlen
-    def read(self, name):
-        info = self.hdr[name]
-        o0, o1 = info["data_offsets"]
-        buf = os.pread(self.fd, o1 - o0, self.base + o0)
-        return torch.frombuffer(bytearray(buf), dtype=ST_DTYPE[info["dtype"]]).reshape(info["shape"])
-    def read_many(self, names, threads=16):
-        with ThreadPoolExecutor(threads) as ex:
-            return dict(zip(names, ex.map(self.read, names)))
+class BinCkpt:  # v3 checkpoint 选择性读 (偏移全由固定布局算出)
+    def __init__(self, root, pattern):
+        self.root, self.n_layer, self.fds = root, len(pattern), {}
+        self.sink_idx = {li: sum(pattern[:li]) for li in range(len(pattern)) if pattern[li] == 1}
+    def fd(self, rel):
+        if rel not in self.fds:
+            self.fds[rel] = os.open(f"{self.root}/{rel}", os.O_RDONLY)
+        return self.fds[rel]
+    def read(self, rel, off, shape, dt):
+        n = dt.itemsize
+        for s in shape:
+            n *= s
+        buf = os.pread(self.fd(rel), n, off)
+        assert len(buf) == n, f"❌ 读 {rel} off={off} 不足"
+        return torch.frombuffer(bytearray(buf), dtype=dt).reshape(shape)
+    def layer_cuda(self, li):  # 该层 cuda 侧全部张量 (名字同 v2)
+        out = {"self_attn.qkv_proj.q4k": self.read("cuda/attn_q4k.bin", li * ATTN_LB, (QKV_N, RB_D), torch.uint8),
+               "self_attn.o_proj.q4k": self.read("cuda/attn_q4k.bin", li * ATTN_LB + QKV_N * RB_D, (D, RB_O), torch.uint8),
+               "input_layernorm.weight": self.read("cuda/norms.bf16.bin", li * 2 * D * 2, (D,), torch.bfloat16),
+               "post_attention_layernorm.weight": self.read("cuda/norms.bf16.bin", (li * 2 + 1) * D * 2, (D,), torch.bfloat16)}
+        if li in self.sink_idx:
+            out["self_attn.attention_sink_bias"] = self.read("cuda/sink.bf16.bin", self.sink_idx[li] * 128 * 2, (128,), torch.bfloat16)
+        if li == 0:
+            out["mlp.gate_proj.q4k"] = self.read("cuda/dense_q4k.bin", 0, (FF_DENSE, RB_D), torch.uint8)
+            out["mlp.up_proj.q4k"] = self.read("cuda/dense_q4k.bin", FF_DENSE * RB_D, (FF_DENSE, RB_D), torch.uint8)
+            out["mlp.down_proj.q4k"] = self.read("cuda/dense_q4k.bin", 2 * FF_DENSE * RB_D, (D, RB_O), torch.uint8)
+            return out
+        out["mlp.gate.weight"] = self.read("cuda/gate.bf16.bin", (li - 1) * N_EXP * D * 2, (N_EXP, D), torch.bfloat16)
+        out["mlp.gate.e_score_correction_bias"] = self.read("cuda/gate_bias.f32.bin", (li - 1) * N_EXP * 4, (N_EXP,), torch.float32)
+        return out
+    def read_expert(self, li, e, m, suf):
+        off, shp, dt = EXP_SEGS[(m, suf)]
+        return self.read(f"npu_experts/layer_{li:02d}.bin", e * SLOT_B + off, shp, dt)
 
 def q4k_to_bf16(enc):
     deq = gq.dequantize(enc.numpy(), GGMLQuantizationType.Q4_K)
@@ -80,26 +107,22 @@ tok = AutoTokenizer.from_pretrained(ag.repo, trust_remote_code=True)
 L = cfg.num_hidden_layers
 
 t0 = time.time()
-shared = StReader(f"{ag.ckpt}/shared.safetensors")
-emb_w = q4k_to_bf16(shared.read("embed_tokens.q4k"))
-head_w = q6k_to_bf16(shared.read("lm_head.q6k"))
-norm_w = shared.read("model.norm.weight").to(dev)
+ck = BinCkpt(ag.ckpt, cfg.hybrid_layer_pattern)
+emb_w = q4k_to_bf16(ck.read("cuda/embed.q4k.bin", 0, (V, RB_D), torch.uint8))
+head_w = q6k_to_bf16(ck.read("cuda/lm_head.q6k.bin", 0, (V, D // 256 * 210), torch.uint8))
+norm_w = ck.read("cuda/norms.bf16.bin", L * 2 * D * 2, (D,), torch.bfloat16).to(dev)
 log(f"✅ embed/lm_head/norm 就绪 ({time.time() - t0:.0f}s)")
 t0 = time.time()
-readers, layers, meta_params = [], [], []
+layers, meta_params = [], []
 for li in range(L):
-    r = StReader(f"{ag.ckpt}/layer_{li:02d}.safetensors")
-    readers.append(r)
     with torch.device("meta"):
         layer = DecoderLayer(cfg, li, attention_projection_layout=cfg.attention_projection_layout)
     sd = {}
-    for nm in r.hdr:
-        if nm.startswith("experts."):
-            continue
+    for nm, t in ck.layer_cuda(li).items():
         if nm.endswith(".q4k"):
-            sd[nm.replace(".q4k", ".weight")] = q4k_to_bf16(r.read(nm))
+            sd[nm.replace(".q4k", ".weight")] = q4k_to_bf16(t)
         else:
-            sd[nm] = r.read(nm).to(dev)
+            sd[nm] = t.to(dev)
     missing, unexpected = layer.load_state_dict(sd, assign=True, strict=False)
     assert not unexpected and all(".experts." in m for m in missing), (missing, unexpected)
     layer.eval()
@@ -111,13 +134,13 @@ rot_full = Rotary(config=cfg, is_swa=False).to(dev)
 rot_swa = Rotary(config=cfg, is_swa=True).to(dev)
 
 def load_experts(li, eids):
-    r = readers[li]
     eids = list(range(cfg.n_routed_experts)) if eids is None else sorted(eids)
-    names = [f"experts.{e}.{m}.{p}" for e in eids for m in ("gate_proj", "up_proj", "down_proj") for p in ("u2", "s", "b")]
-    raw = r.read_many(names)
+    keys = [(e, m, p) for e in eids for m in ("gate_proj", "up_proj", "down_proj") for p in ("u2", "s", "b")]
+    with ThreadPoolExecutor(16) as ex:
+        raw = dict(zip(keys, ex.map(lambda k: ck.read_expert(li, *k), keys)))
     for e in eids:
         for m in ("gate_proj", "up_proj", "down_proj"):
-            w = dequant_expert(raw[f"experts.{e}.{m}.u2"], raw[f"experts.{e}.{m}.s"], raw[f"experts.{e}.{m}.b"])
+            w = dequant_expert(raw[(e, m, "u2")], raw[(e, m, "s")], raw[(e, m, "b")])
             layers[li].get_submodule(f"mlp.experts.{e}.{m}")._parameters["weight"] = torch.nn.Parameter(w, requires_grad=False)
 
 def unload_experts(li, eids):

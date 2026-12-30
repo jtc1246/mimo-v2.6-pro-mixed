@@ -1,6 +1,6 @@
 // MiMo V2.6 Pro 混合推理引擎 (GPU + 8x NPU: decode/prefill/采样/生成队列; MIMO_NPU=0 回退 GPU 单设备 + 专家盘上流式), extern "C" 给 python ctypes 调用
-// 权重 = 自包含量化 checkpoint mimo_int2_aff_v2 (safetensors, 格式见 HF 仓库 jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4 的 quant_format.md), 全部格式转换在加载期, 磁盘只读
-// v2 布局: 顶层仅 format.json, cuda/{shared,layer_NN}.safetensors = 非专家张量, npu_experts/layer_NN.safetensors = experts.* (层00无); 张量名与编码同 v1
+// 权重 = 自包含量化 checkpoint mimo_int2_aff_v3 (纯二进制无文件头, 固定布局, 逐比特定义见 checkpoint 内 quant_format.md), 全部格式转换在加载期, 磁盘只读
+// v3 布局: cuda/{attn_q4k,dense_q4k,norms.bf16,sink.bf16,gate.bf16,gate_bias.f32,embed.q4k,lm_head.q6k}.bin + npu_experts/layer_NN.bin (层00无); 张量编码同 v2
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -15,7 +15,6 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
-#include <unordered_map>
 #include <vector>
 #include "cu.h"
 #include "npu.h"
@@ -44,7 +43,7 @@ const bool IS_SWA[N_LAYER] = {0,1,1,1,1,1,1,0,1,1,1,1,1,1,1,0,1,1,1,1,1,1,1,0,1,
 inline uint64_t q4k_rb(int k) { return (uint64_t)k / 256 * 144; }
 const uint64_t RB_D = q4k_rb(D), RB_O = q4k_rb(O_K); // 3456 / 9216
 const uint64_t QKV_B = (uint64_t)QKV_N * RB_D, O_B = (uint64_t)D * RB_O;
-// 专家槽布局 (与 checkpoint 张量字节一致, 顺序 [gate|up|down] x [u2|s|b])
+// 专家槽布局 (顺序 [gate|up|down] x [u2|s|b]; v3 磁盘布局与槽布局逐字节相同, 一个专家 SLOT_B 连续)
 const uint64_t SEG_U2 = 3145728, SEG_S = 196608, SEG_B = 786432; // gate/up: 2048x1536 / 2048x48x2 / 2048x192x2; down 字节数相同
 const uint64_t EOFF[9] = {0, SEG_U2, SEG_U2 + SEG_S, 4128768, 4128768 + SEG_U2, 4128768 + SEG_U2 + SEG_S, 8257536, 8257536 + SEG_U2, 8257536 + SEG_U2 + SEG_S};
 const uint64_t SLOT_B = 12386304;
@@ -111,53 +110,14 @@ CUfunction F_lstat1, F_lstat2, F_lstat_wb;
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// ---- safetensors 最小解析 (格式自产固定: 名字无转义, 嵌套只有 __metadata__ 一层) ----
-struct St {
-    int fd = -1;
-    uint64_t base = 0;
-    std::unordered_map<string, std::pair<uint64_t, uint64_t>> ents; // name -> (绝对偏移, 字节数)
-};
-
-St st_open(const string& path) {
-    St st;
-    st.fd = open(path.c_str(), O_RDONLY);
-    if (st.fd < 0) { fprintf(stderr, "❌ 打不开 %s\n", path.c_str()); _Exit(1); }
-    uint64_t hlen = 0;
-    if (pread(st.fd, &hlen, 8, 0) != 8) { fprintf(stderr, "❌ 读头失败 %s\n", path.c_str()); _Exit(1); }
-    string h(hlen, 0);
-    for (uint64_t got = 0; got < hlen;) {
-        ssize_t r = pread(st.fd, h.data() + got, hlen - got, 8 + got);
-        if (r <= 0) { fprintf(stderr, "❌ 读头失败 %s\n", path.c_str()); _Exit(1); }
-        got += r;
-    }
-    st.base = 8 + hlen;
-    size_t p = 0;
-    while (true) {
-        size_t q0 = h.find('"', p);
-        if (q0 == string::npos) break;
-        size_t q1 = h.find('"', q0 + 1);
-        string name = h.substr(q0 + 1, q1 - q0 - 1);
-        size_t ob = h.find('{', q1);
-        int depth = 1; // 找匹配 '}' (值里无字符串内花括号)
-        size_t e = ob + 1;
-        for (; depth; e++) depth += h[e] == '{' ? 1 : (h[e] == '}' ? -1 : 0);
-        if (name != "__metadata__") {
-            size_t dp = h.find("\"data_offsets\"", ob);
-            if (dp == string::npos || dp >= e) { fprintf(stderr, "❌ %s 无 data_offsets: %s\n", path.c_str(), name.c_str()); _Exit(1); }
-            uint64_t o0 = strtoull(h.c_str() + h.find('[', dp) + 1, nullptr, 10);
-            uint64_t o1 = strtoull(h.c_str() + h.find(',', dp) + 1, nullptr, 10);
-            st.ents[name] = {st.base + o0, o1 - o0};
-        }
-        p = e;
-    }
-    return st;
-}
-
-std::pair<uint64_t, uint64_t> st_ent(const St& st, const string& name, uint64_t expect) {
-    auto it = st.ents.find(name);
-    if (it == st.ents.end()) { fprintf(stderr, "❌ 缺张量 %s\n", name.c_str()); _Exit(1); }
-    if (expect && it->second.second != expect) { fprintf(stderr, "❌ %s 字节 %lu != 期望 %lu\n", name.c_str(), it->second.second, expect); _Exit(1); }
-    return it->second;
+// ---- v3 纯二进制布局: 无文件头, 偏移全部由固定布局决定 (quant_format.md), 打开时校验文件大小 ----
+int open_bin(const string& path, uint64_t expect) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "❌ 打不开 %s\n", path.c_str()); _Exit(1); }
+    struct stat st = {};
+    fstat(fd, &st);
+    if ((uint64_t)st.st_size != expect) { fprintf(stderr, "❌ %s 大小 %lld != 期望 %lu\n", path.c_str(), (long long)st.st_size, expect); _Exit(1); }
+    return fd;
 }
 
 void read_all(int fd, uint64_t off, void* dst, uint64_t len) {
@@ -202,16 +162,13 @@ vector<float> read_bf16_f32(int fd, uint64_t off, uint64_t n) { // bf16 张量 -
     return out;
 }
 
-// ---- 专家流式读: 8 线程各读一个专家的 9 段进 pinned ----
+// ---- 专家流式读: 8 线程各读一个专家进 pinned (v3 磁盘布局 = 槽布局, 整专家一次连续 pread) ----
 void read_experts(int m, const int* eids) {
     int fd = G_lfd[m + 1];
     const uint64_t* eo = G_eoff.data() + ((uint64_t)m * N_EXP) * 9;
     vector<std::thread> ths;
     for (int i = 0; i < TOPK; i++) ths.emplace_back([&, i] {
-        const uint64_t* o9 = eo + (uint64_t)eids[i] * 9;
-        uint8_t* dst = G_exph + (uint64_t)i * SLOT_B;
-        const uint64_t len[9] = {SEG_U2, SEG_S, SEG_B, SEG_U2, SEG_S, SEG_B, SEG_U2, SEG_S, SEG_B};
-        for (int s = 0; s < 9; s++) read_all(fd, o9[s], dst + EOFF[s], len[s]);
+        read_all(fd, eo[(uint64_t)eids[i] * 9], G_exph + (uint64_t)i * SLOT_B, SLOT_B);
     });
     for (auto& t : ths) t.join();
 }
@@ -526,14 +483,20 @@ void mimo_init(const char* dir, int gpu) {
     if (G_ctx < 256) G_ctx = 256;
     G_prof_lv = getenv("MIMO_PROF") ? atoi(getenv("MIMO_PROF")) : 0;
     double t0 = now_s();
-    { // shared: embed q4k 原样常驻 + lm_head q6k -> f16 -> Q8_0 重排 + model.norm
-        St st = st_open(G_dir + "/cuda/shared.safetensors");
-        auto e = st_ent(st, "embed_tokens.q4k", (uint64_t)VOCAB * RB_D);
-        G_embed = Cu::alloc(e.second);
-        load_dev(st.fd, e.first, e.second, G_embed);
-        auto lh = st_ent(st, "lm_head.q6k", (uint64_t)VOCAB * (D / 256) * 210);
-        CUdeviceptr tmp6 = Cu::alloc(lh.second);
-        load_dev(st.fd, lh.first, lh.second, tmp6);
+    const uint64_t ATTN_LB = QKV_B + O_B, NORM_LB = (uint64_t)2 * D * 2, GATE_LB = (uint64_t)N_EXP * D * 2;
+    int n_swa = 0;
+    for (int L = 0; L < N_LAYER; L++) n_swa += IS_SWA[L];
+    int nfd = open_bin(G_dir + "/cuda/norms.bf16.bin", (uint64_t)N_LAYER * NORM_LB + D * 2);
+    { // shared: embed q4k 原样常驻 + lm_head q6k -> f16 -> Q8_0 重排 + model.norm (norms bin 末尾)
+        uint64_t emb_b = (uint64_t)VOCAB * RB_D, lmh_b = (uint64_t)VOCAB * (D / 256) * 210;
+        int efd = open_bin(G_dir + "/cuda/embed.q4k.bin", emb_b);
+        G_embed = Cu::alloc(emb_b);
+        load_dev(efd, 0, emb_b, G_embed);
+        close(efd);
+        int lfd = open_bin(G_dir + "/cuda/lm_head.q6k.bin", lmh_b);
+        CUdeviceptr tmp6 = Cu::alloc(lmh_b);
+        load_dev(lfd, 0, lmh_b, tmp6);
+        close(lfd);
         CUdeviceptr tmp16 = Cu::alloc((uint64_t)VOCAB * D * 2);
         Cu::launch(F_dq_q6k, VOCAB, 1, 128, tmp6, D, tmp16);
         uint64_t rbq8 = (uint64_t)(D / 32) * 34;
@@ -544,13 +507,11 @@ void mimo_init(const char* dir, int gpu) {
         Cu::sync();
         Cu::ck(cuMemFree(tmp6), "free q6k");
         Cu::ck(cuMemFree(tmp16), "free lm16");
-        auto nm = st_ent(st, "model.norm.weight", D * 2);
-        auto nf = read_bf16_f32(st.fd, nm.first, D);
+        auto nf = read_bf16_f32(nfd, (uint64_t)N_LAYER * NORM_LB, D);
         G_mnorm = Cu::alloc(D * 4);
         Cu::h2d(G_mnorm, nf.data(), D * 4);
         Cu::sync();
-        close(st.fd);
-        fprintf(stderr, "ℹ️ shared 加载完成 (embed q4k %.2fGB + lm_head Q8_0 %.2fGB, %.1fs)\n", e.second / 1e9, VOCAB * rbq8 / 1e9, now_s() - t0);
+        fprintf(stderr, "ℹ️ shared 加载完成 (embed q4k %.2fGB + lm_head Q8_0 %.2fGB, %.1fs)\n", emb_b / 1e9, VOCAB * rbq8 / 1e9, now_s() - t0);
     }
     G_qkvw = Cu::alloc(QKV_B * N_LAYER);
     G_ow = Cu::alloc(O_B * N_LAYER);
@@ -561,60 +522,52 @@ void mimo_init(const char* dir, int gpu) {
     G_eoff.resize((uint64_t)N_MOE * N_EXP * 9);
     G_lfd.resize(N_LAYER);
     double t1 = now_s();
+    int afd = open_bin(G_dir + "/cuda/attn_q4k.bin", (uint64_t)N_LAYER * ATTN_LB);
+    int kfd = open_bin(G_dir + "/cuda/sink.bf16.bin", (uint64_t)n_swa * N_HEAD * 2);
+    int gfd = open_bin(G_dir + "/cuda/gate.bf16.bin", (uint64_t)N_MOE * GATE_LB);
+    int bfd = open_bin(G_dir + "/cuda/gate_bias.f32.bin", (uint64_t)N_MOE * N_EXP * 4);
+    int swa_i = 0;
     for (int L = 0; L < N_LAYER; L++) {
-        char p[512];
-        snprintf(p, sizeof(p), "%s/cuda/layer_%02d.safetensors", G_dir.c_str(), L);
-        St st = st_open(p);
-        G_lfd[L] = -1; // v2: 专家流式读的常驻 fd 指向 npu_experts 文件 (层0无), cuda 文件加载完即关
-        auto qkv = st_ent(st, "self_attn.qkv_proj.q4k", QKV_B);
-        load_dev(st.fd, qkv.first, QKV_B, G_qkvw + QKV_B * L);
-        auto ow = st_ent(st, "self_attn.o_proj.q4k", O_B);
-        load_dev(st.fd, ow.first, O_B, G_ow + O_B * L);
-        auto n1 = st_ent(st, "input_layernorm.weight", D * 2);
-        auto n2 = st_ent(st, "post_attention_layernorm.weight", D * 2);
-        auto f1 = read_bf16_f32(st.fd, n1.first, D), f2 = read_bf16_f32(st.fd, n2.first, D);
+        G_lfd[L] = -1; // 专家流式读的常驻 fd 指向 npu_experts 文件 (层0无)
+        load_dev(afd, (uint64_t)L * ATTN_LB, QKV_B, G_qkvw + QKV_B * L);
+        load_dev(afd, (uint64_t)L * ATTN_LB + QKV_B, O_B, G_ow + O_B * L);
+        auto f1 = read_bf16_f32(nfd, (uint64_t)L * NORM_LB, D), f2 = read_bf16_f32(nfd, (uint64_t)L * NORM_LB + D * 2, D);
         Cu::h2d(G_norms + (uint64_t)L * 2 * D * 4, f1.data(), D * 4);
         Cu::h2d(G_norms + ((uint64_t)L * 2 + 1) * D * 4, f2.data(), D * 4);
         Cu::sync(); // f1/f2 栈上临时
         if (IS_SWA[L]) {
-            auto sk = st_ent(st, "self_attn.attention_sink_bias", N_HEAD * 2);
-            auto sf = read_bf16_f32(st.fd, sk.first, N_HEAD);
+            auto sf = read_bf16_f32(kfd, (uint64_t)swa_i * N_HEAD * 2, N_HEAD);
+            swa_i++;
             Cu::h2d(G_sink + (uint64_t)L * N_HEAD * 4, sf.data(), N_HEAD * 4);
             Cu::sync();
         }
         if (L == 0) {
-            auto dg = st_ent(st, "mlp.gate_proj.q4k", (uint64_t)FF_DENSE * RB_D);
-            auto du = st_ent(st, "mlp.up_proj.q4k", (uint64_t)FF_DENSE * RB_D);
-            auto dd = st_ent(st, "mlp.down_proj.q4k", (uint64_t)D * RB_O);
+            int dfd = open_bin(G_dir + "/cuda/dense_q4k.bin", 2 * (uint64_t)FF_DENSE * RB_D + (uint64_t)D * RB_O);
             G_dense = Cu::alloc(2 * (uint64_t)FF_DENSE * RB_D + (uint64_t)D * RB_O);
-            load_dev(st.fd, dg.first, dg.second, G_dense);
-            load_dev(st.fd, du.first, du.second, G_dense + (uint64_t)FF_DENSE * RB_D);
-            load_dev(st.fd, dd.first, dd.second, G_dense + 2 * (uint64_t)FF_DENSE * RB_D);
+            load_dev(dfd, 0, (uint64_t)FF_DENSE * RB_D, G_dense);
+            load_dev(dfd, (uint64_t)FF_DENSE * RB_D, (uint64_t)FF_DENSE * RB_D, G_dense + (uint64_t)FF_DENSE * RB_D);
+            load_dev(dfd, 2 * (uint64_t)FF_DENSE * RB_D, (uint64_t)D * RB_O, G_dense + 2 * (uint64_t)FF_DENSE * RB_D);
+            close(dfd);
         } else {
             int m = L - 1;
-            auto gw = st_ent(st, "mlp.gate.weight", (uint64_t)N_EXP * D * 2);
-            auto gf = read_bf16_f32(st.fd, gw.first, (uint64_t)N_EXP * D);
+            auto gf = read_bf16_f32(gfd, (uint64_t)m * GATE_LB, (uint64_t)N_EXP * D);
             Cu::h2d(G_gate + (uint64_t)m * N_EXP * D * 4, gf.data(), (uint64_t)N_EXP * D * 4);
             Cu::sync();
-            auto gb = st_ent(st, "mlp.gate.e_score_correction_bias", N_EXP * 4);
-            read_all(st.fd, gb.first, G_bias.data() + (uint64_t)m * N_EXP, N_EXP * 4);
-            snprintf(p, sizeof(p), "%s/npu_experts/layer_%02d.safetensors", G_dir.c_str(), L);
-            St ste = st_open(p);
-            G_lfd[L] = ste.fd;
-            char nm[96];
-            const char* mats[3] = {"gate_proj", "up_proj", "down_proj"};
-            const uint64_t lens[3] = {SEG_U2, SEG_S, SEG_B};
-            const char* sufs[3] = {"u2", "s", "b"};
-            for (int e = 0; e < N_EXP; e++)
-                for (int mi = 0; mi < 3; mi++)
-                    for (int si = 0; si < 3; si++) {
-                        snprintf(nm, sizeof(nm), "experts.%d.%s.%s", e, mats[mi], sufs[si]);
-                        G_eoff[(((uint64_t)m * N_EXP + e) * 3 + mi) * 3 + si] = st_ent(ste, nm, lens[si]).first;
-                    }
+            read_all(bfd, (uint64_t)m * N_EXP * 4, G_bias.data() + (uint64_t)m * N_EXP, N_EXP * 4);
+            char p[512];
+            snprintf(p, sizeof(p), "%s/npu_experts/layer_%02d.bin", G_dir.c_str(), L);
+            G_lfd[L] = open_bin(p, (uint64_t)N_EXP * SLOT_B);
+            for (int e = 0; e < N_EXP; e++) // 固定布局: 专家 e 从 e*SLOT_B 起连续, 段序与槽布局 EOFF 相同
+                for (int s = 0; s < 9; s++)
+                    G_eoff[((uint64_t)m * N_EXP + e) * 9 + s] = (uint64_t)e * SLOT_B + EOFF[s];
         }
-        close(st.fd); // v2: cuda 层文件加载完即关
         if (L % 10 == 0) fprintf(stderr, "\rℹ️ 层 %d/%d 加载", L, N_LAYER);
     }
+    close(afd);
+    close(nfd);
+    close(kfd);
+    close(gfd);
+    close(bfd);
     fprintf(stderr, "\rℹ️ 70 层注意力/norm/路由加载完成 (%.1fs)\n", now_s() - t1);
     uint64_t rows = 0; // KV: 全注意力层按 GPU 份额行数 (split-KV 精确公式), SWA 层 SWA_RS 槽环形 (窗口 128)
     uint64_t ngpu_rows = (uint64_t)G_ctx;
@@ -1253,12 +1206,12 @@ int64_t mimo_wasm_out(int idx, uint8_t* dst) { // 自定义采样的输出: 第 
     return WasmSampler::out_get((uint32_t)idx, dst);
 }
 
-void mimo_cache_init(const char* dir) { // mimo_init 之后调用; 模型标识 = 权重目录名 + shared 权重字节数 (换权重/量化需要换缓存目录)
+void mimo_cache_init(const char* dir) { // mimo_init 之后调用; 模型标识 = 权重目录名 + lm_head 字节数 (换权重/量化需要换缓存目录; v3 布局起 tag 版本 v2, 旧缓存不复用)
     char tag[320];
     struct stat st = {};
-    stat((G_dir + "/cuda/shared.safetensors").c_str(), &st);
+    stat((G_dir + "/cuda/lm_head.q6k.bin").c_str(), &st);
     string base = G_dir.substr(G_dir.find_last_of('/') + 1);
-    snprintf(tag, sizeof(tag), "mimo-v26-mixed %s shared=%lld kv=q8_0 v1", base.c_str(), (long long)st.st_size);
+    snprintf(tag, sizeof(tag), "mimo-v26-mixed %s lmhead=%lld kv=q8_0 v2", base.c_str(), (long long)st.st_size);
     Cache::cache_init(dir, tag, G_kq, G_ks, G_vq, G_vs, G_kvoff, IS_SWA, N_LAYER, WIN, SWA_RS, KV_H * HD, (KV_H * HD / 32) * 2, KV_H * VHD, (KV_H * VHD / 32) * 2);
 }
 

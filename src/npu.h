@@ -4,7 +4,7 @@
 // MiMo V2.6 Pro NPU 侧 (NCHIP x 310P3): 全部 384 个路由专家 W2A8 affine 纯 TP (每芯 gate/up 256 行 + down 256 列切片)
 // 结构照搬 glm5.3-mixed/npu.h (worker/doorbell/BAR/加载流水), 格式换 W2 affine (repack_w2.h + kernels_mimo_npu.cpp)
 // 每芯每层链: k_gemm_w2gu2 (每核独吞一专家, 尾部融合 silu+qx8+hrep/haux) -> k_gemm_w2sp -> done
-// 权重源 = 自包含 checkpoint 的 layer safetensors (专家张量偏移由 mimo.cpp 解析传入), 加载期 repack, 磁盘只读
+// 权重源 = 自包含 checkpoint 的 npu_experts/layer_NN.bin (v3 纯二进制, 专家张量偏移由 mimo.cpp 按固定布局算出传入), 加载期 repack, 磁盘只读
 // 未来扩展 (6x 300i duo / W4A8 g128): 改 NCHIP/格式常量 + pack_expert_chip + enqueue_layer 的 kernel 选择; down kernel 目前按每芯 256k 切片 (2 组) 写死, 芯数变更需配套改
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
@@ -193,7 +193,7 @@ void load_all(const int* fds, const uint64_t* eoff) {
                 uint64_t a = span * t / 8 & ~4095ull, b = t == 7 ? span : (span * (t + 1) / 8 & ~4095ull);
                 for (uint64_t got = a; got < b;) {
                     ssize_t r = pread(fd, dst + got, b - got, emin[m] + got);
-                    if (r == 0) break; // v2 布局: 专家区就是文件末尾, emax 的 4096 对齐尾巴可越过 EOF, 该段不会被 pack 使用
+                    if (r == 0) break; // v3 布局: 整个文件就是专家区, emax 的 4096 对齐尾巴可越过 EOF, 该段不会被 pack 使用
                     if (r < 0) { fprintf(stderr, "❌ pread 层 %d 专家区\n", m + 1); _Exit(1); }
                     got += r;
                 }
