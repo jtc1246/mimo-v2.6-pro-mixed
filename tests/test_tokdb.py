@@ -5,10 +5,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mimo_tok
 import server
 
-REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
+REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
 mimo_tok.load(f"{REPO}/tokenizer.json")
 C = mimo_tok.CTL
-d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tokdb_tmp")
+d = "/root/local_llm/test_kv_caches/mimo_tokdb_tmp"
 shutil.rmtree(d, ignore_errors=True)
 os.mkdir(d)
 server.open_tokdb(d)

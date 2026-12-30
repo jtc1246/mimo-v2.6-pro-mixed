@@ -12,7 +12,7 @@ import mimo
 from transformers import AutoTokenizer
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"))
+ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd"))
 ap.add_argument("--n-prompt", type=int, default=300)
 ap.add_argument("--max-new", type=int, default=24)
 ag = ap.parse_args()

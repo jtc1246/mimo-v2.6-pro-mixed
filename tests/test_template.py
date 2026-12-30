@@ -9,7 +9,7 @@ from tokenizers import Tokenizer
 import mimo_tok
 import server
 
-REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
+REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
 mimo_tok.load(f"{REPO}/tokenizer.json")
 full = Tokenizer.from_file(f"{REPO}/tokenizer.json")
 env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]) # 与 transformers 的 jinja 配置一致

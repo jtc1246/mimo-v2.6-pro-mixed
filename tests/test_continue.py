@@ -7,7 +7,7 @@ import mimo
 import mimo_tok
 import server
 
-REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
+REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
 mimo_tok.load(f"{REPO}/tokenizer.json")
 C = mimo_tok.CTL
 enc = mimo_tok.encode
@@ -82,7 +82,7 @@ ids_a = server.build_tokens([U, {"role": "assistant", "content": [{"type": "text
 chk("cont_out 正文段 (分段列表拼成一个续写段)", co == {"text": "部分正文", "ids": enc("部分正文")} and ids_a == server.build_tokens([U, {"role": "assistant", "content": "部分正文"}], True, "content"))
 
 # 输出 token 缓存: 续写段照常查库 (查到用生成时的 token); 结束后 已提交+生成 拼成整体存回
-TMP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tokdb_cont_tmp")
+TMP = "/root/local_llm/test_kv_caches/mimo_tokdb_cont_tmp"
 os.makedirs(TMP, exist_ok=True)
 server.open_tokdb(TMP)
 custom = [11, 22, 33] # 故意与分词结果不同, 模拟生成时存下的 token 序列

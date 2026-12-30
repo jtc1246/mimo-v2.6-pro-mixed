@@ -18,7 +18,7 @@ ap.add_argument("--temp", type=float, default=0.0, help="0 = 贪心")
 ap.add_argument("--top-p", type=float, default=0.95)
 ap.add_argument("--no-think", action="store_true")
 ap.add_argument("--raw", action="store_true", help="不加 chat 模板, 直接续写")
-ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"))
+ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd"))
 ag = ap.parse_args()
 
 mimo_tok.load(f"{ag.repo}/tokenizer.json")

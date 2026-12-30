@@ -9,7 +9,7 @@ import mimo
 import mimo_tok
 import server
 
-HF_DIR = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
+HF_DIR = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
 mimo_tok.load(f"{HF_DIR}/tokenizer.json")
 C = mimo_tok.CTL
 enc = mimo_tok.encode

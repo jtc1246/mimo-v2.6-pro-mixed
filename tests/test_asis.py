@@ -6,7 +6,7 @@ import mimo
 import mimo_tok
 import server
 
-REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
+REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
 mimo_tok.load(f"{REPO}/tokenizer.json")
 C = mimo_tok.CTL
 enc = mimo_tok.encode

@@ -11,7 +11,7 @@ import mimo_mm
 import mimo_tok
 import server
 
-REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
+REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
 mimo_tok.load(f"{REPO}/tokenizer.json")
 mimo_mm.G_hann = torch.hann_window(960)
 mimo_mm.G_melfb = mimo_mm.mel_fbank(481, 128, 24000)

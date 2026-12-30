@@ -55,10 +55,10 @@ prefill 以 4096 token 的 chunk 成对流水处理: 输入不足两个 chunk �
 ```bash
 source $CANN_HOME/set_env.sh
 MIMO_CTX=131072 python -u -c "import mimo; mimo.init(); ..."   # ctypes 包装见 mimo.py
-python -u server.py --port 8002 --cache-dir ../mimo_cache      # OpenAI 兼容服务 (见 docs/server.md; 仓库根的 start.sh 是本人本地启动脚本)
+python -u server.py --port 8002 --cache-dir /path/to/cache      # OpenAI 兼容服务 (见 docs/server.md; 仓库根的 start.sh 是本人本地启动脚本)
 ```
 
-环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/v3_mimo_int2_sccn50_final) 与 `MIMO_DIR` (官方 HF 仓库目录: tokenizer + modeling + 多模态塔权重, 默认 /mnt/tmp/mimo_v26_pro_mopd) — 两个默认值都是本人本机路径, 其它环境请自行设置; `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解), `MIMO_DEC_FUSE=0` (关闭浅 ctx 融合单遍注意力, 回退 rope+attn+mrg 三连), `MIMO_L2PF=0` (关闭 NPU 等待窗的下一层权重 L2 预取)。
+环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/models/v3_mimo_int2_sccn50_final) 与 `MIMO_DIR` (官方 HF 仓库目录: tokenizer + modeling + 多模态塔权重, 默认 /mnt/tmp/models/mimo_v26_pro_mopd) — 两个默认值都是本人本机路径, 其它环境请自行设置; `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解), `MIMO_DEC_FUSE=0` (关闭浅 ctx 融合单遍注意力, 回退 rope+attn+mrg 三连), `MIMO_L2PF=0` (关闭 NPU 等待窗的下一层权重 L2 预取)。
 
 ## 设备分工与显存/容量账
 

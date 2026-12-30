@@ -9,10 +9,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mimo_mm
 import mimo_tok
 
-REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
+REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
 HERE = os.path.dirname(os.path.abspath(__file__))
 MEDIA = os.path.join(HERE, "mm_media")
-CACHE = os.path.join(HERE, "mm_cache_tmp")
+CACHE = "/root/local_llm/test_kv_caches/mimo_mm_cache_tmp"
 os.makedirs(MEDIA, exist_ok=True)
 shutil.rmtree(CACHE, ignore_errors=True)
 os.makedirs(CACHE)

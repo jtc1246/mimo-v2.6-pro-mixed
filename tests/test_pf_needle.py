@@ -13,7 +13,7 @@ import mimo_tok
 IM_START, IM_END, THINK = 151644, 151645, 151667
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"))
+ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd"))
 ap.add_argument("--n-ctx", type=int, default=1800)
 ap.add_argument("--max-new", type=int, default=300)
 ag = ap.parse_args()

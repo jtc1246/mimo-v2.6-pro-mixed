@@ -11,7 +11,7 @@ import mimo
 import mimo_tok
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"))
+ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd"))
 ap.add_argument("--depths", default="0,131072,262144,524288,983040")
 ap.add_argument("--pf-tokens", type=int, default=8192)
 ap.add_argument("--dec-tokens", type=int, default=12)

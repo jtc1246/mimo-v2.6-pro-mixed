@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mimo
 from transformers import AutoTokenizer
 
-REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
+REPO = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
 SCALE = 0.07216878364870322
 FULL_LAYERS = [0, 7, 15, 23, 31, 39, 47, 55, 62, 69]
 N_CTX = 2048

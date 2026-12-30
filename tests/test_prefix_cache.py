@@ -11,8 +11,8 @@ import mimo
 import mimo_tok
 import server
 
-HF_DIR = os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd")
-CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prefix_cache_tmp") # 测试专用缓存目录, 每次清空重建
+HF_DIR = os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd")
+CACHE = "/root/local_llm/test_kv_caches/mimo_prefix_cache_tmp" # 测试专用缓存目录, 每次清空重建
 IM_START, IM_END = 151644, 151645
 fails = 0
 

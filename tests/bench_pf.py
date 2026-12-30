@@ -11,7 +11,7 @@ import mimo
 import mimo_tok
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/mimo_v26_pro_mopd"))
+ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd"))
 ap.add_argument("--total", type=int, default=8192)
 ap.add_argument("--seg", type=int, default=2048)
 ag = ap.parse_args()
