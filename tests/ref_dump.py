@@ -16,7 +16,7 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--ckpt", default="/mnt/tmp/models/v3_mimo_int2_sccn50_final")  # 默认是本人本机路径 (同 MIMO_MODELS 的默认), 其它环境用 --ckpt 指定; v3 纯二进制布局
+ap.add_argument("--ckpt", default="/mnt/tmp/models/v3_mimo_sccn50_final")  # 默认是本人本机路径 (同 MIMO_MODELS 的默认), 其它环境用 --ckpt 指定; v3 纯二进制布局
 ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd"))
 ap.add_argument("--text", default="人工智能的发展历史可以追溯到 20 世纪")
 ap.add_argument("--text-file", default="", help="从文件读长文本 (覆盖 --text)")
@@ -79,7 +79,7 @@ class BinCkpt:  # v3 checkpoint 选择性读 (偏移全由固定布局算出)
         return out
     def read_expert(self, li, e, m, suf):
         off, shp, dt = EXP_SEGS[(m, suf)]
-        return self.read(f"npu_experts/layer_{li:02d}.bin", e * SLOT_B + off, shp, dt)
+        return self.read(f"npu_experts_2bit/layer_{li:02d}.bin", e * SLOT_B + off, shp, dt)
 
 def q4k_to_bf16(enc):
     deq = gq.dequantize(enc.numpy(), GGMLQuantizationType.Q4_K)

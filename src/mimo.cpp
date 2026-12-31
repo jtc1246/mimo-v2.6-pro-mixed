@@ -1,6 +1,6 @@
 // MiMo V2.6 Pro 混合推理引擎 (GPU + 8x NPU: decode/prefill/采样/生成队列; MIMO_NPU=0 回退 GPU 单设备 + 专家盘上流式), extern "C" 给 python ctypes 调用
 // 权重 = 自包含量化 checkpoint mimo_int2_aff_v3 (纯二进制无文件头, 固定布局, 逐比特定义见 checkpoint 内 quant_format.md), 全部格式转换在加载期, 磁盘只读
-// v3 布局: cuda/{attn_q4k,dense_q4k,norms.bf16,sink.bf16,gate.bf16,gate_bias.f32,embed.q4k,lm_head.q6k}.bin + npu_experts/layer_NN.bin (层00无); 张量编码同 v2
+// v3 布局 (2bit/4bit 合并包, 本引擎用 2bit): cuda/{attn_q4k,dense_q4k,norms.bf16,sink.bf16,gate.bf16,gate_bias.f32,embed.q4k,lm_head.q6k}.bin + npu_experts_2bit/layer_NN.bin (层00无); 张量编码同 v2
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -528,7 +528,7 @@ void mimo_init(const char* dir, int gpu) {
     int bfd = open_bin(G_dir + "/cuda/gate_bias.f32.bin", (uint64_t)N_MOE * N_EXP * 4);
     int swa_i = 0;
     for (int L = 0; L < N_LAYER; L++) {
-        G_lfd[L] = -1; // 专家流式读的常驻 fd 指向 npu_experts 文件 (层0无)
+        G_lfd[L] = -1; // 专家流式读的常驻 fd 指向 npu_experts_2bit 文件 (层0无)
         load_dev(afd, (uint64_t)L * ATTN_LB, QKV_B, G_qkvw + QKV_B * L);
         load_dev(afd, (uint64_t)L * ATTN_LB + QKV_B, O_B, G_ow + O_B * L);
         auto f1 = read_bf16_f32(nfd, (uint64_t)L * NORM_LB, D), f2 = read_bf16_f32(nfd, (uint64_t)L * NORM_LB + D * 2, D);
@@ -555,7 +555,7 @@ void mimo_init(const char* dir, int gpu) {
             Cu::sync();
             read_all(bfd, (uint64_t)m * N_EXP * 4, G_bias.data() + (uint64_t)m * N_EXP, N_EXP * 4);
             char p[512];
-            snprintf(p, sizeof(p), "%s/npu_experts/layer_%02d.bin", G_dir.c_str(), L);
+            snprintf(p, sizeof(p), "%s/npu_experts_2bit/layer_%02d.bin", G_dir.c_str(), L);
             G_lfd[L] = open_bin(p, (uint64_t)N_EXP * SLOT_B);
             for (int e = 0; e < N_EXP; e++) // 固定布局: 专家 e 从 e*SLOT_B 起连续, 段序与槽布局 EOFF 相同
                 for (int s = 0; s < 9; s++)
