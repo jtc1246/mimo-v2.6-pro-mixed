@@ -11,3 +11,5 @@ tools/*
 !tools/get_ffmpeg.sh
 tests/npu_w4moe/test_repack
 tests/npu_w4moe/_build.log
+tests/npu_w4moe/_*.log
+tests/npu_w4moe/pf_test_w4

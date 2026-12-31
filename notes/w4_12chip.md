@@ -137,8 +137,17 @@ down 段字节: u16 = [3:0] nib(kh) | [7:4] nib(kh+32) | [11:8] nib(kh+16) | [15
   teacher-forced 21/24, 低层 KV 相对 RMS ~2e-3; 踩坑: meta 扩展表尾部 DataCopy 长度非 32B 整倍数 → holeb/holesz
   被截掉读成垃圾 → 野读 GM 整链挂死 (AI core 0%、无设备异常日志), 已补 pad 修复
 - ✅ 文档 (README/impl/server --bits 双位宽)
-- ✅ server --bits 4 API 冒烟: 1M ctx 加载 69.3s, 缓存 tag 带 w4, 短请求正常; 长 prompt 3599 tok prefill ~8.3s
-  (~430 tok/s, 单 chunk 无流水) + decode ~24ms/token (41.7 tok/s), 输出质量正常
+- ✅ server --bits 4 API 冒烟: 1M ctx 加载 ~70s, 缓存 tag 带 w4; 3599 tok 单 chunk prefill ~430 tok/s;
+  decode 39.3-41.7 tok/s (~24-25ms/token)
+- ✅ 跨 chunk/缓存 (2026-12-31 下半): 5405 tok (2 chunks 流水) 正常; 同 prompt 完整命中 5401/5405 (输出逐字一致,
+  ttft 2.1s); 多轮追加命中 5402 只重算 65 (单条消息改尾部命中 0 是既有消息边界语义, 非 W4 问题)
+- ✅ 文件隔离: tmp_models/ckpt_w2only|ckpt_w4only 软链目录 (无对方 npu_experts 与 embed) 两种位宽各自初始化+decode 正常
+- ✅ 长 prefill: 44.8k tok (11 chunks) x2 发 ~718 tok/s 稳定 (memcpy doorbell 形态), 输出正常
+- ⚠️ 2026-12-31 一次 17961 tok prefill 后 E8 卡 (59136) 从 PCIe 掉线 (寄存器读全 F, DMA 死), 服务 507899 退出,
+  其余 10 芯预下发自旋 kernel 卡死 100% + 43GB 泄漏 (平台无 BMC 不支持带内 reset, 宿主机重启恢复)。
+  排查: 单芯 pf 满 chunk 压测 15 轮 + 4 芯并发 (含 E8 两芯) 全部逐字节确定、对拍 7.9e-4; 重启后 44.8k x2 不复现
+  → 定性偏 E8 硬件瞬断 (该卡 12-28 掉线前科, 当天冷启动 probe 也超时重试过); kernel 野写嫌疑排除到高置信。
+  伴随发现: 热重启后 6 卡 BAR4 全回 1.1GB (再证"上电定格"), doorbell 走 memcpy 回退
 
 ## 8. 遗留疑点
 
