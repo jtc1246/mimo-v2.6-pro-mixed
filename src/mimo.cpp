@@ -1231,6 +1231,6 @@ void mimo_cache_init(const char* dir) { // mimo_init 之后调用; 模型标识 
     Cache::cache_init(dir, tag, G_kq, G_ks, G_vq, G_vs, G_kvoff, IS_SWA, N_LAYER, WIN, SWA_RS, KV_H * HD, (KV_H * HD / 32) * 2, KV_H * VHD, (KV_H * VHD / 32) * 2);
 }
 
-void mimo_cache_stats(int* out) { Cache::cache_stats(out); } // [命中 token, 输入写入 token, 输出写入 token]
+void mimo_cache_stats(int* out) { Cache::cache_stats(out); } // [命中 token, 输入写入 KV token, 输入写入 state 数, 输出写入 state 数 (0/1)]
 
 } // extern "C"

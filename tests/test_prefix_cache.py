@@ -72,7 +72,7 @@ def gen(ids, use_cache=True, max_new=64):
     plan = mimo.cache_plan(ids) if use_cache else None
     out = list(mimo.generate(ids, max_new, think=1, seed=7, cache=plan, temperature=0.0))
     ev = out[:-1] if out and out[-1] in mimo.EOS_IDS else out # 算进 KV 的输出 (不含结束 token)
-    return out, ev, (mimo.cache_stats() if use_cache else (0, 0, 0)), plan
+    return out, ev, (mimo.cache_stats() if use_cache else (0, 0, 0, 0)), plan
 
 
 def n_points():
@@ -90,7 +90,7 @@ ids1 = server.build_tokens([{"role": "user", "content": "请背诵静夜思的�
 out_nc, ev_nc, _, _ = gen(ids1, use_cache=False) # 基准 (不用缓存)
 out1, ev1, st1, plan1 = gen(ids1) # 第一次: 全未命中, 写入
 chk("首次与不缓存输出一致", out1 == out_nc, f"{len(out1)} tokens")
-chk("首次统计", st1[0] == 0 and st1[1] == plan1[0][-1] and st1[2] == len(ids1) + len(ev1) - plan1[0][-1], f"stats={st1} 点数={n_points()}")
+chk("首次统计", st1[0] == 0 and st1[1] == plan1[0][-1] and st1[2] == sum(win_plan(plan1[0])[0]) and st1[3] == out_win(plan1[0], len(ids1) + len(ev1)), f"stats={st1} 点数={n_points()}")
 out2, ev2, st2, _ = gen(ids1) # 第二次: 命中最后一个有窗口的点 (短 prompt = 第一个点), 之后重算
 out2b, _, st2b, _ = gen(ids1) # 第三次: 与第二次同路径, 必须逐 token 一致
 hit1 = expect_hit(plan1[0])
@@ -154,7 +154,7 @@ sp_w2 = os.path.join(CACHE, key_w2[:2], key_w2[2:4], key_w2, "state.bin")
 mt_w2 = os.path.getmtime(os.path.join(CACHE, key_w2[:2], key_w2[2:4], key_w2, "kvcache.bin"))
 os.remove(sp_w2)
 out18, ev18, st18, _ = gen(ids10, max_new=16)
-chk("终点 state.bin 被删: 回退到前一个窗口点", st18[0] == pos10[0] and st18[1] == 0, f"stats={st18}")
+chk("终点 state.bin 被删: 回退到前一个窗口点", st18[0] == pos10[0] and st18[1] == 0 and st18[2] == 1, f"stats={st18}") # st[2]=1: 补写了该点的 state
 out18b, _, st18b, _ = gen(ids10, max_new=16)
 chk("回退请求补写了 state (kvcache 未动), 再次命中恢复", st18b[0] == pos10[1] and os.path.exists(sp_w2) and os.path.getmtime(os.path.join(CACHE, key_w2[:2], key_w2[2:4], key_w2, "kvcache.bin")) == mt_w2, f"stats={st18b}")
 

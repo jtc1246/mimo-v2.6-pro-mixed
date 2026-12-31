@@ -134,8 +134,9 @@ struct Job { // 写盘队列的一项 (自包含, 生成线程准备好一切, �
     size_t bytes = 0; // 补齐后
     uint64_t off = 0;
     bool trunc = false;
-    int tokens = 0; // 本项覆盖的 token 数 (统计用)
-    bool is_out = false; // 统计进输出还是输入
+    int tokens = 0; // 本项覆盖的输入 KV token 数 (统计用)
+    int states = 0; // 本项写成功时计入的 state (SWA 窗口块) 数 (统计用, 0/1)
+    bool is_out = false; // states 统计进输出还是输入
 };
 
 std::mutex G_cq_mu;
@@ -143,7 +144,8 @@ std::condition_variable G_cq_cv;
 std::deque<Job> G_cq;
 size_t G_cq_bytes = 0;
 int G_cq_pending = 0; // 未完成的 Job 数 (含正在写的)
-int G_cw_in = 0, G_cw_out = 0; // 本请求写成功的 token 数 (写盘线程更新)
+int G_cw_in = 0; // 本请求写成功的输入 KV token 数 (写盘线程更新)
+int G_cst_in = 0, G_cst_out = 0; // 本请求写成功的 state (SWA 窗口块) 数: 输入点 / 输出点 (0 或 1)
 std::thread G_cw_th;
 
 // ---- 本请求的 plan (单序列, 生成线程独占; finish 等待归零后才会开始下一请求) ----
@@ -378,7 +380,8 @@ void writer_loop() {
         }
         if (!ok) fprintf(stderr, "⚠️ 缓存写入失败: %s\n", j.path.c_str());
         std::lock_guard<std::mutex> lk(G_cq_mu);
-        if (ok && j.tokens) (j.is_out ? G_cw_out : G_cw_in) += j.tokens;
+        if (ok && j.tokens) G_cw_in += j.tokens;
+        if (ok && j.states) (j.is_out ? G_cst_out : G_cst_in) += j.states;
         G_cq_pending--;
         G_cq_cv.notify_all();
     }
@@ -489,7 +492,9 @@ void put_range(const std::string& path, int a, int b, uint64_t& off, std::vector
     }
 }
 
-void put_swa(const std::string& dir, int b, int nw, bool trunc) { // 窗口块拷出并入队 (写 <dir>/state.bin 整个文件); trunc = 本点第一个块 (建目录清旧文件)
+// 窗口块拷出并入队 (写 <dir>/state.bin 整个文件); trunc = 本点第一个块 (建目录清旧文件)
+// count: 本块自己计 state 数 (点其余文件已在盘的纯补写场景; 其它场景在点的收尾 job 上计, 经 point_ok 门控)
+void put_swa(const std::string& dir, int b, int nw, bool trunc, bool count) {
     size_t bytes = al((size_t)nw * swa_rowb());
     uint8_t* buf = (uint8_t*)aligned_alloc(AL, bytes);
     memset(buf + (size_t)nw * swa_rowb(), 0, bytes - (size_t)nw * swa_rowb());
@@ -501,6 +506,7 @@ void put_swa(const std::string& dir, int b, int nw, bool trunc) { // 窗口块�
     j.bytes = bytes;
     j.off = 0;
     j.trunc = trunc;
+    j.states = count;
     enqueue(std::move(j));
 }
 
@@ -618,7 +624,7 @@ int cache_begin(const int* toks, int n, int n_cp, const int* pos, const uint8_t*
     CP_outtmp[0] = 0;
     {
         std::lock_guard<std::mutex> lk(G_cq_mu);
-        G_cw_in = G_cw_out = 0;
+        G_cw_in = G_cst_in = G_cst_out = 0;
     }
     if (!CP_n) return 0;
     Cu::use(); // 生成线程: 加载要 h2d
@@ -671,12 +677,13 @@ void cache_crossed(int watermark) { // prefill 每个 chunk 对后调用: 把已
             char dir[2304]; // 只补 state.bin (被外部删掉后的恢复), kvcache.bin 不动; 不带 trunc (trunc 会清掉整个点), 文件自身由写盘线程按 off=0 截断
             key_dir(&CP_key[(size_t)i * 32], dir, sizeof(dir));
             int b = CP_pos[i], nw = std::min(b, C_WIN);
-            put_swa(dir, b, nw, false);
+            put_swa(dir, b, nw, false, CP_ms[i].swa == nw); // metadata 已对的纯补写: state 数记在数据块上
             if (CP_ms[i].swa != nw) { // 原本没写过窗口的点 (swa_rows=0): metadata 的 swa_rows 要跟上 (读取端按它校验大小), 其余字段原样重拼
                 Job j;
                 j.kind = 1;
                 j.path = dir;
                 j.meta = make_meta(&CP_key[(size_t)i * 32], CP_ms[i].out ? "output" : "prompt", CP_ms[i].start, CP_ms[i].end, CP_ms[i].segs, i, nw);
+                j.states = 1;
                 enqueue(std::move(j));
             }
             continue;
@@ -685,7 +692,7 @@ void cache_crossed(int watermark) { // prefill 每个 chunk 对后调用: 把已
         key_dir(&CP_key[(size_t)i * 32], dir, sizeof(dir));
         std::string kv = std::string(dir) + "/kvcache.bin";
         int a = i ? CP_pos[i - 1] : 0, b = CP_pos[i];
-        if (CP_win[i]) put_swa(dir, b, std::min(b, C_WIN), true); // 本点要写窗口块 (完整窗口, 可跨段伸进更早/命中区); 第一个块: trunc 建目录清旧文件
+        if (CP_win[i]) put_swa(dir, b, std::min(b, C_WIN), true, false); // 本点要写窗口块 (完整窗口, 可跨段伸进更早/命中区); 第一个块: trunc 建目录清旧文件
         uint64_t off = 0;
         std::vector<int> segs;
         put_range(kv, a, b, off, segs, !CP_win[i]); // 没有窗口块时首个子段兼任 trunc
@@ -694,6 +701,7 @@ void cache_crossed(int watermark) { // prefill 每个 chunk 对后调用: 把已
         j.path = dir;
         j.meta = make_meta(&CP_key[(size_t)i * 32], "prompt", a, b, segs, i, CP_win[i] ? std::min(b, C_WIN) : 0);
         j.tokens = b - a;
+        j.states = CP_win[i];
         enqueue(std::move(j));
     }
 }
@@ -736,13 +744,13 @@ void cache_finish(const int* out, int n_out, int p) {
             bool first = (CP_pos[CP_n - 1] - 1) / WIN_BLK != (p - 1) / WIN_BLK; // 输出点窗口块规则 (qwen 同款): 跨进新 1024 块, 或距上一个有窗口的点 >= 256
             bool w_win = first || p - CP_last_win >= WIN_MIN;
             cache_out_flush(p, true);
-            if (w_win) put_swa(CP_outtmp, p, std::min(p, C_WIN), false); // 末尾完整窗口永远是最新写入, 槽内必然有效
+            if (w_win) put_swa(CP_outtmp, p, std::min(p, C_WIN), false, false); // 末尾完整窗口永远是最新写入, 槽内必然有效
             Job j;
             j.kind = 1;
             j.path = CP_outtmp;
             j.rename_to = dir;
             j.meta = make_meta(okey, "output", CP_pos[CP_n - 1], p, CP_outsegs, CP_n, w_win ? std::min(p, C_WIN) : 0);
-            j.tokens = p - CP_pos[CP_n - 1];
+            j.states = w_win;
             j.is_out = true;
             enqueue(std::move(j));
             wrote = true;
@@ -756,11 +764,12 @@ void cache_finish(const int* out, int n_out, int p) {
     CP_n = 0;
 }
 
-void cache_stats(int* out) { // [命中 token, 输入写入 token, 输出写入 token]
+void cache_stats(int* out) { // [命中 token, 输入写入 KV token, 输入写入 state 数, 输出写入 state 数 (0/1)] (与 qwen 同口径)
     std::lock_guard<std::mutex> lk(G_cq_mu);
     out[0] = CP_hit;
     out[1] = G_cw_in;
-    out[2] = G_cw_out;
+    out[2] = G_cst_in;
+    out[3] = G_cst_out;
 }
 
 } // namespace Cache

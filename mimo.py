@@ -144,8 +144,8 @@ def cache_plan(ids, medias=(), skips=()):
         s = e
     return (pos, b"".join(hs), b"".join(ks))
 
-def cache_stats(): # 生成结束之后: (命中 token, 输入写入 token, 输出写入 token); 未启用时全 0
-    out = (ctypes.c_int * 3)()
+def cache_stats(): # 生成结束之后: (命中 token, 输入写入 KV token, 输入写入 state 数, 输出写入 state 数 0或1); 未启用时全 0 (与 qwen 同口径)
+    out = (ctypes.c_int * 4)()
     _lib.mimo_cache_stats(out)
     return tuple(out)
 

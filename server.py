@@ -507,12 +507,12 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
             "sampling": sp, "seed": seed, "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
-def make_usage(p, n_out): # OpenAI 格式的 usage (生成结束后调用); cached_tokens 用 OpenAI 的名字, 其余是前缀缓存统计
-    hit, w_in, w_out = mimo.cache_stats() if p["cache"] is not None else (0, 0, 0)
+def make_usage(p, n_out): # OpenAI 格式的 usage (生成结束后调用); 字段与 qwen 一致: cached_tokens 用 OpenAI 的名字, 其余是前缀缓存统计 (state = SWA 窗口块)
+    hit, kv_in, st_in, st_out = mimo.cache_stats() if p["cache"] is not None else (0, 0, 0, 0)
     n_in = len(p["ids"])
     return {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out,
-            "prompt_tokens_details": {"cached_tokens": hit, "uncached_tokens": n_in - hit, "cache_written_tokens": w_in},
-            "completion_tokens_details": {"cache_written_tokens": w_out}}
+            "prompt_tokens_details": {"cached_tokens": hit, "uncached_tokens": n_in - hit, "cache_written_tokens": kv_in, "cache_written_states": st_in},
+            "completion_tokens_details": {"cache_written_states": st_out}}
 
 
 def generate_tokens(p): # 生成器, 逐个返回 (token id, 自定义采样输出 bytes 或 None); 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
