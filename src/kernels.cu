@@ -839,6 +839,65 @@ __global__ void __launch_bounds__(64) k_gemv_w2down(const uint8_t* u2, const uin
     if ((threadIdx.x & 31) == 0) y[row] = (acc_flag ? y[row] : 0.0f) + wgt * acc;
 }
 
+// ---- W4 对称专家 (bits=4 盘上流式回退路径) ----
+
+// W4 对称 (mimo_int4_g128_v3 §5) 行内积: w = s*(nib-8), nib 4bit 低 nibble 在前, s fp16@gsz (gate/up 128 / down 64)
+// 每 lane 一个 32 子段 (16 字节), acc += s[组]*(Σ nib·x - 8Σx); 整 warp 一行
+__device__ __forceinline__ float w4sym_row_dot(const uint8_t* u4, const uint8_t* s, int gsz, int k, const __half* x) {
+    int lane = threadIdx.x & 31;
+    float acc = 0;
+    for (int j = lane; j < k / 32; j += 32) {
+        const uint8_t* ub = u4 + j * 16;
+        float su = 0, sx = 0;
+#pragma unroll
+        for (int bb = 0; bb < 16; bb++) {
+            uint32_t v = ub[bb];
+            float x0 = __half2float(x[j * 32 + bb * 2]), x1 = __half2float(x[j * 32 + bb * 2 + 1]);
+            su += (float)(v & 15) * x0 + (float)(v >> 4) * x1;
+            sx += x0 + x1;
+        }
+        acc += h2f(ld16(s + (size_t)(j * 32 / gsz) * 2)) * (su - 8.0f * sx);
+    }
+    return warp_sum(acc);
+}
+
+__global__ void __launch_bounds__(64) k_gemv_w4glu(const uint8_t* gu4, const uint8_t* gs, const uint8_t* uu4, const uint8_t* us, int k, int n, const __half* x, __half* h) {
+    int row = blockIdx.x * 2 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    float g = w4sym_row_dot(gu4 + (size_t)row * (k / 2), gs + (size_t)row * (k / 64), 128, k, x);
+    float u = w4sym_row_dot(uu4 + (size_t)row * (k / 2), us + (size_t)row * (k / 64), 128, k, x);
+    if ((threadIdx.x & 31) == 0) h[row] = __float2half(g / (1.0f + expf(-g)) * u);
+}
+
+__global__ void __launch_bounds__(64) k_gemv_w4down(const uint8_t* u4, const uint8_t* s, int k, int n, const __half* h, float* y, float wgt, int acc_flag) {
+    int row = blockIdx.x * 2 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    float acc = w4sym_row_dot(u4 + (size_t)row * (k / 2), s + (size_t)row * (k / 32), 64, k, h);
+    if ((threadIdx.x & 31) == 0) y[row] = (acc_flag ? y[row] : 0.0f) + wgt * acc;
+}
+
+// ---- q5_K embed (bits=4 的 embed.q5k.bin, quant_format.md §10) ----
+
+__device__ __forceinline__ float dq_q5k_one(const uint8_t* blk, int c) { // 块内列 c (0..255) 反量化
+    int t = c >> 6, cm = c & 31, lo = (c & 63) < 32;
+    int nib = lo ? (blk[48 + 32 * t + cm] & 0xF) : (blk[48 + 32 * t + cm] >> 4);
+    int hbit = (blk[16 + cm] >> (2 * t + (lo ? 0 : 1))) & 1;
+    float d6, m6;
+    scale_min_k4(blk + 4, c >> 5, d6, m6);
+    return h2f(*(const uint16_t*)blk) * d6 * (float)(nib + 16 * hbit) - h2f(*(const uint16_t*)(blk + 2)) * m6;
+}
+
+__global__ void __launch_bounds__(256) k_embed_q5k(const uint8_t* E, const int* dyn, float* x, int k) {
+    const uint8_t* r = E + (uint64_t)dyn[0] * (uint64_t)(k / 256) * 176;
+    for (int i = threadIdx.x; i < k; i += 256) x[i] = dq_q5k_one(r + (i >> 8) * 176, i & 255);
+}
+
+__global__ void __launch_bounds__(256) k_embed_q5k_pf(const uint8_t* E, const int* toks, float* X, int k) { // grid (T)
+    const uint8_t* r = E + (uint64_t)toks[blockIdx.x] * (uint64_t)(k / 256) * 176;
+    float* x = X + (uint64_t)blockIdx.x * k;
+    for (int i = threadIdx.x; i < k; i += 256) x[i] = dq_q5k_one(r + (i >> 8) * 176, i & 255);
+}
+
 // ==================== prefill 批量 (chunk) ====================
 // y[t][n] f32 = W @ x[t][k] (tensor core, fp16 输入 fp32 累加), 自 glm5.3-mixed/kernels.cu gemm_body 原样移植
 // grid (ceil(T/64), ceil(n/64)), block 128 = 2x2 warp

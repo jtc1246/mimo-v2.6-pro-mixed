@@ -15,6 +15,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--repo", default=os.environ.get("MIMO_DIR", "/mnt/tmp/models/mimo_v26_pro_mopd"))
 ap.add_argument("--n-prompt", type=int, default=300)
 ap.add_argument("--max-new", type=int, default=24)
+ap.add_argument("--bits", type=int, default=2)
 ag = ap.parse_args()
 
 tok = AutoTokenizer.from_pretrained(ag.repo, trust_remote_code=True)
@@ -24,7 +25,7 @@ while len(ids) < ag.n_prompt:
     ids = ids + ids # 文本不够就平铺
 ids = ids[: ag.n_prompt]
 print(f"ℹ️ prompt {len(ids)} tokens, 续写 {ag.max_new}")
-mimo.init()
+mimo.init(bits=ag.bits)
 
 def softmax(x):
     e = np.exp(x - x.max())

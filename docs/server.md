@@ -10,7 +10,8 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--model-dir` | `$MIMO_MODELS` (或 /mnt/tmp/models/v3_mimo_sccn50_final, 本人本机路径) | 引擎权重目录 (mimo_int2_aff_v3 checkpoint, 纯二进制布局) |
+| `--model-dir` | `$MIMO_MODELS` (或 /mnt/tmp/models/v3_mimo_sccn50_final, 本人本机路径) | 引擎权重目录 (2bit/4bit 合并 checkpoint, 纯二进制布局) |
+| `--bits` | 2 | 专家位宽: 2 = W2 affine (8 芯/4 卡), 4 = W4 对称 (12 芯/6 卡); 两种位宽的 KV/前缀缓存不互通 (缓存 tag 带位宽) |
 | `--hf-dir` | `$MIMO_DIR` (或 /mnt/tmp/models/mimo_v26_pro_mopd, 本人本机路径) | 官方 [XiaomiMiMo/MiMo-V2.6-Pro-MOPD](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-MOPD) 仓库目录 (tokenizer + modeling + 多模态塔权重 + audio_tokenizer/; 不需要整包, 具体文件清单见 README 权重段) |
 | `--tokenizer` | `<hf-dir>/tokenizer.json` | tokenizer.json |
 | `--host` / `--port` | 0.0.0.0 / 8000 | port 0 表示自动分配, 实际端口见启动完成日志 |

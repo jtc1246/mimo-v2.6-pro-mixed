@@ -1,8 +1,8 @@
 # mimo_v2.6_pro_mixed
 
-MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注意力/KV/dense/embed/lm_head) + 4x Atlas 300I Duo 共 8x 310P3 (全部 384 个路由专家 **W2A8 affine** 张量并行)。自研引擎, 不依赖推理框架, 架构移植自 [glm5.3-mixed](https://github.com/jtc1246/glm5.3-mixed)。
+MiMo-V2.6-Pro-MOPD (1.02T MoE, 70 层) 的本地混合推理: 1x RTX 6000D (注意力/KV/dense/embed/lm_head) + Atlas 300I Duo x 310P3 (全部 384 个路由专家张量并行)。两种位宽二选一 (服务/测试的 `--bits` 参数): **2bit = W2A8 affine, 4 卡 8 芯 (默认)**; **4bit = W4A8 对称, 6 卡 12 芯** (64 粒度切分, 每专家 8 芯x192 + 4 芯x128 轻芯按专家号轮转, 设计见 [notes/w4_12chip.md](notes/w4_12chip.md))。自研引擎, 不依赖推理框架, 架构移植自 [glm5.3-mixed](https://github.com/jtc1246/glm5.3-mixed)。
 
-权重 = 自包含量化 checkpoint `mimo_int2_aff_v3` (318GB, 纯二进制无文件头固定布局; 专家 2.625 bpw = 2bit 码 + s fp16@g128 + b fp16@g32; 注意力/dense q4_K, embed q4_K, lm_head q6_K), 逐比特格式定义见 checkpoint 内的 quant_format.md。HF 仓库 [jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4](https://huggingface.co/jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4) 目前为 v1 布局 (safetensors 容器, 张量字节与 v3 逐字节相同, 本引擎不直接加载), 量化管线代码与 sha256 校验清单在该仓库。磁盘文件只读, 全部格式转换在加载期。
+权重 = 自包含量化 checkpoint (纯二进制无文件头固定布局, 2bit/4bit 合并包, 逐比特格式定义见 checkpoint 内的 quant_format.md): 2bit 用 `mimo_int2_aff_v3` (npu_experts_2bit/, 318GB, 专家 2.625 bpw = 2bit 码 + s fp16@g128 + b fp16@g32, embed q4_K), 4bit 用 `mimo_int4_g128_v3` (npu_experts_4bit/, 521GB, 专家 u4 对称 + gate/up s fp16@g128 + down s fp16@g64, embed q5_K); 注意力/dense q4_K 与 lm_head q6_K 两种位宽共享。HF 仓库 [jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4](https://huggingface.co/jtc1246/mimo_v2.6_pro_mixed_huawei_2bit_cuda_q4) 目前为 v1 布局 (safetensors 容器, 张量字节与 v3 逐字节相同, 本引擎不直接加载), 量化管线代码与 sha256 校验清单在该仓库。磁盘文件只读, 全部格式转换在加载期。
 
 另需官方 [XiaomiMiMo/MiMo-V2.6-Pro-MOPD](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Pro-MOPD) 仓库的部分文件 (目录由 `MIMO_DIR` / `--hf-dir` 指定, 不需要整包 1T+): 纯文本 (服务加 `--no-multimodal`) 只要 `tokenizer.json`; 多模态 (图片/视频/音频, 服务默认开) 另需 `config.json`、`modeling_mimo_v2.py`、`configuration_mimo_v2.py`、`model.safetensors.index.json`、塔权重所在的两个非专家分片 `model_pp0_ep0_shard0.safetensors` (34.4GB) + `model_pp0_ep0_shard1.safetensors` (2.0GB) (塔本身 ~3GB, 但按分片读取) 和 `audio_tokenizer/` 整个目录 (config.json + model.safetensors, 1.9GB); 部分测试 (AutoTokenizer / 官方模板对照) 还要 tokenizer 全套 (`vocab.json` / `merges.txt` / `tokenizer_config.json` / `chat_template.jinja`)。
 
@@ -58,7 +58,7 @@ MIMO_CTX=131072 python -u -c "import mimo; mimo.init(); ..."   # ctypes 包装�
 python -u server.py --port 8002 --cache-dir /path/to/cache      # OpenAI 兼容服务 (见 docs/server.md; 仓库根的 start.sh 是本人本地启动脚本)
 ```
 
-环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/models/v3_mimo_sccn50_final) 与 `MIMO_DIR` (官方 HF 仓库目录: tokenizer + modeling + 多模态塔权重, 默认 /mnt/tmp/models/mimo_v26_pro_mopd) — 两个默认值都是本人本机路径, 其它环境请自行设置; `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_CARDS` (逗号分隔的 4 个 NPU 卡号, npu-smi info -m 的 NPU ID, 整卡选取; 不传默认从卡号 58000 起升序选、到头回绕到更小的), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解), `MIMO_DEC_FUSE=0` (关闭浅 ctx 融合单遍注意力, 回退 rope+attn+mrg 三连), `MIMO_L2PF=0` (关闭 NPU 等待窗的下一层权重 L2 预取)。
+环境变量: `MIMO_MODELS` (checkpoint 目录, 默认 /mnt/tmp/models/v3_mimo_sccn50_final) 与 `MIMO_DIR` (官方 HF 仓库目录: tokenizer + modeling + 多模态塔权重, 默认 /mnt/tmp/models/mimo_v26_pro_mopd) — 两个默认值都是本人本机路径, 其它环境请自行设置; `MIMO_CTX` (全注意力层 KV 容量 tokens, 默认 1048576), `MIMO_NPU=0` (回退纯 GPU + 专家盘上流式), `MIMO_NPU_CARDS` (逗号分隔的 NPU 卡号, npu-smi info -m 的 NPU ID, 整卡选取, 数量 = bits=2 时 4 张 / bits=4 时 6 张; 不传默认从卡号 58000 起升序选、到头回绕到更小的), `MIMO_NPU_NOBAR=1` (doorbell 不走 BAR MMIO), `MIMO_PROF=1` (decode 相位分解), `MIMO_DEC_FUSE=0` (关闭浅 ctx 融合单遍注意力, 回退 rope+attn+mrg 三连), `MIMO_L2PF=0` (关闭 NPU 等待窗的下一层权重 L2 预取)。
 
 ## 设备分工与显存/容量账
 

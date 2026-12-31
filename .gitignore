@@ -9,3 +9,5 @@ tests/probe_attnchain
 tests/mm_media/
 tools/*
 !tools/get_ffmpeg.sh
+tests/npu_w4moe/test_repack
+tests/npu_w4moe/_build.log

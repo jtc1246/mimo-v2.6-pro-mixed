@@ -40,10 +40,11 @@ W2 affine 语义 (checkpoint w = u·s + b, u∈0..3): 零点全由 b 吸收; Σu
 | 变量 | 作用 |
 |---|---|
 | MIMO_MODELS | checkpoint 目录 (默认 /mnt/tmp/models/v3_mimo_sccn50_final, 本人本机路径) |
+| (--bits) | server.py/测试脚本参数: 2 = W2 affine 8 芯 (默认), 4 = W4 对称 12 芯 (布局/推导见 notes/w4_12chip.md) |
 | MIMO_DIR | python 侧: 官方 HF 仓库目录 (tokenizer/modeling/多模态塔, 默认 /mnt/tmp/models/mimo_v26_pro_mopd, 本人本机路径) |
 | MIMO_CTX | 全注意力层 KV 容量 tokens (默认 1048576 = 模型原生上限) |
 | MIMO_NPU=0 | 回退纯 GPU + 专家盘上流式 (~1.2s/token, A/B 用) |
-| MIMO_NPU_CARDS | 逗号分隔的 4 个 NPU 卡号 (npu-smi info -m 的 NPU ID), 整卡选取, 数量/存在性/重复都会校验; 不传默认从卡号 58000 起升序选、到头回绕到更小的 |
+| MIMO_NPU_CARDS | 逗号分隔的 NPU 卡号 (npu-smi info -m 的 NPU ID), 整卡选取, 数量必须等于位宽对应卡数 (bits=2: 4 张, bits=4: 6 张), 存在性/重复都会校验; 不传默认从卡号 58000 起升序选、到头回绕到更小的 |
 | MIMO_NPU_NOBAR=1 | doorbell 全走 memcpy |
 | MIMO_PROF=1 | decode 相位分解 (逐相位同步, 本身拖慢) |
 | MIMO_DEC_FUSE=0 | 关闭浅 ctx 融合单遍注意力 (回退 rope+attn+mrg 三连) |

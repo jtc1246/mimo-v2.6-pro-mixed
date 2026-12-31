@@ -752,6 +752,7 @@ def main():
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000, help="0 表示由系统自动分配, 实际端口见启动完成的日志")
     p.add_argument("--gpu", type=int, default=0, help="CUDA GPU 编号 (引擎与多模态塔同卡)")
+    p.add_argument("--bits", type=int, default=2, choices=(2, 4), help="专家位宽: 2 = W2 affine (8 芯/4 卡), 4 = W4 对称 (12 芯/6 卡)")
     p.add_argument("--ctx", type=int, default=None, help="最大上下文 (prompt + 输出), 默认用引擎默认值 (MIMO_CTX 环境变量, 1048576)")
     p.add_argument("--model-name", default="mimo-v2.6-pro", help="对外返回的模型名; 请求里的 model 不校验")
     p.add_argument("--cache-dir", default=None, help="缓存目录, 不指定则不启用: 输出 token 缓存 (sqlite) + 媒体转换缓存 (media/) + 磁盘前缀缓存 (KV 落盘)")
@@ -772,7 +773,7 @@ def main():
     if G_args.sampler_rootfs:
         log(f"ℹ️ 自定义采样: 编译镜像 {wasm_sampler.G_image}, 编译缓存 {wasm_sampler.G_dir}, 临时目录 {wasm_sampler.G_tmp}")
     mimo_tok.load(G_args.tokenizer)
-    mimo.init(G_args.model_dir, G_args.gpu, cache_dir=G_cache_dir)
+    mimo.init(G_args.model_dir, G_args.gpu, cache_dir=G_cache_dir, bits=G_args.bits)
     user_action.setup(mimo._lib, "mimo")
     if not G_args.no_multimodal: # 引擎之后加载 (引擎显存固定分配; 这里加载塔权重显存不够就让 torch 报错退出)
         import mimo_mm
