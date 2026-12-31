@@ -149,6 +149,13 @@ down 段字节: u16 = [3:0] nib(kh) | [7:4] nib(kh+32) | [11:8] nib(kh+16) | [15
   → 定性偏 E8 硬件瞬断 (该卡 12-28 掉线前科, 当天冷启动 probe 也超时重试过); kernel 野写嫌疑排除到高置信。
   伴随发现: 热重启后 6 卡 BAR4 全回 1.1GB (再证"上电定格"), doorbell 走 memcpy 回退
 
+- ✅ decode kernel 提速 (2026-12-31 下半, 纯 kernel 改动, GM 布局/host/pf 零改动): 单芯整链 127.6 -> 88.3µs (101 -> 146 GB/s, gu 57.3->56.7 / down 65.2->31.9)。
+  改动: ① down 每轮一个段, 跨 3 块聚合 DMA (26KB) + 整片 And 2 平面 + lo 平面 And 后 int16 乘 16 对齐 hi (And 后高 nibble 为 0, 乘法不跨字节),
+  同段 6 个 mmad 在 L0C 原位累加 (cmatrixInitVal=false), drain 整段一次 (48 fractal 单 Cast, 单 scale); ② down qbuf 3 级预取;
+  ③ gu 每 sp 一轮 gate+up 双包聚合 DMA, 共用 And 平面喂两个 mmad, drain 宽度 2NI; ④ 两 kernel 的 drain 读 meta 的 Cast 提前 + 立即放行 qbuf
+  (V 队列按序执行, 原来下一轮 DMA 被整个 drain 挡住, 这是 down 从 40->32 的关键)。
+  地板探针 (drain 空转): gu 54.0 (DMA/结构墙, 25KB 突发 ~171GB/s), down 24.7; 剩余差距为 drain V 本身, 判收益递减停手。
+
 ## 8. 遗留疑点
 
 - ✅ 已修: npu.h 的 PF_SCR (917504, 漏 XS 项) 与 kernel 侧 (942080, 含 PF_XS=24576) 不一致, d_pfscr 分配偏小

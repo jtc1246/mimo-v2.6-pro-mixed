@@ -64,7 +64,7 @@ python -u server.py --port 8002 --cache-dir /path/to/cache      # OpenAI 兼容�
 
 - GPU (RTX 6000D 89.8GB): 注意力 qkv/o q4_K (10.7GB) + 层0 dense + embed q4_K + lm_head Q8_0 (加载期从 q6_K 转) + 路由 f32 + 全部 KV。**KV = Q8_0 四平面 (值 u8 + 块 scale fp16), 全注意力层 (10 个) 全长 + SWA 层 (60 个) 16384 槽环形 (窗口 128)**: 1M ctx 共 31.2GB
 - NPU (8x 310P3, 每芯可分配 48.2GB): 每芯 41.0GB = 69 层 x384 专家 x1.477MiB (gate/up 各 256 行 + down 256 列切片, 严格 2.625 bpw)
-- 未来 6x 300i duo / W4A8 g128: 芯数/格式常量 + repack_w2.h 打包 + enqueue_layer kernel 选择集中在 src/npu.h; down kernel 的 2 组/芯切片假设需配套改 (12 芯时 2048 不整除, gu/down 切分要重设计)
+- NPU bits=4 (12x 310P3): 每芯 43.4GB = 69 层 x 629,145,600 B (混合列宽 192/128 变长槽, 轻芯按专家号轮转), 切分/布局/kernel 见 [notes/w4_12chip.md](notes/w4_12chip.md)
 
 ## 目录
 
