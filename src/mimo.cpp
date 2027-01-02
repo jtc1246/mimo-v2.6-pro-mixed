@@ -1,6 +1,6 @@
 // MiMo V2.6 Pro 混合推理引擎 (GPU + 8/12x NPU: decode/prefill/采样/生成队列; bits=2 W2A8 8 芯 / bits=4 W4A8 12 芯; MIMO_NPU=0 回退 GPU 单设备 + 专家盘上流式), extern "C" 给 python ctypes 调用
 // 权重 = 自包含量化 checkpoint mimo_int2_aff_v3 (纯二进制无文件头, 固定布局, 逐比特定义见 checkpoint 内 quant_format.md), 全部格式转换在加载期, 磁盘只读
-// v3 布局 (2bit/4bit 合并包, 本引擎用 2bit): cuda/{attn_q4k,dense_q4k,norms.bf16,sink.bf16,gate.bf16,gate_bias.f32,embed.q4k,lm_head.q6k}.bin + npu_experts_2bit/layer_NN.bin (层00无); 张量编码同 v2
+// v3 布局 (2bit/4bit 合并包): cuda/{attn_q4k,dense_q4k,norms.bf16,sink.bf16,gate.bf16,gate_bias.f32,embed.bf16,lm_head.q6k}.bin + npu_experts_{2bit,4bit}/layer_NN.bin (层00无); 张量编码同 v2; embed 运行用 bf16 (校准口径), embed.q4k/q5k.bin 保留未用
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -467,7 +467,7 @@ void mimo_init(const char* dir, int gpu, int bits) {
     F_copyf = Cu::func("k_copyf");
     F_flag = Cu::func("k_flag");
     F_add = Cu::func("k_add");
-    F_embed = Cu::func(G_bits == 4 ? "k_embed_q5k" : "k_embed_q4k");
+    F_embed = Cu::func("k_embed_bf16"); // embed 用 bf16 (与校准口径一致, 见 quant_format.md embed 节), q4k/q5k kernel 保留未用
     F_dq_q6k = Cu::func("k_dq_q6k_f16");
     F_rope = Cu::func("k_rope_qkv");
     F_attn = Cu::func("k_attn_dec");
@@ -475,7 +475,7 @@ void mimo_init(const char* dir, int gpu, int bits) {
     F_w2glu = Cu::func(G_bits == 4 ? "k_gemv_w4glu" : "k_gemv_w2glu"); // 回退流式路径按位宽选 (参数在 ffn 处分支)
     F_w2down = Cu::func(G_bits == 4 ? "k_gemv_w4down" : "k_gemv_w2down");
     F_gemm_q4k = Cu::func("k_gemm_q4k");
-    F_embed_pf = Cu::func(G_bits == 4 ? "k_embed_q5k_pf" : "k_embed_pf");
+    F_embed_pf = Cu::func("k_embed_bf16_pf");
     F_addnorm_pf = Cu::func("k_addnorm_pf");
     F_norm_only_pf = Cu::func("k_norm_only_pf");
     F_rope_pf = Cu::func("k_rope_qkv_pf");
@@ -502,9 +502,9 @@ void mimo_init(const char* dir, int gpu, int bits) {
     int n_swa = 0;
     for (int L = 0; L < N_LAYER; L++) n_swa += IS_SWA[L];
     int nfd = open_bin(G_dir + "/cuda/norms.bf16.bin", (uint64_t)N_LAYER * NORM_LB + D * 2);
-    { // shared: embed q4k 原样常驻 + lm_head q6k -> f16 -> Q8_0 重排 + model.norm (norms bin 末尾)
-        uint64_t emb_b = (uint64_t)VOCAB * (D / 256) * (G_bits == 4 ? 176 : 144), lmh_b = (uint64_t)VOCAB * (D / 256) * 210; // 4bit 版 embed 是 q5_K
-        int efd = open_bin(G_dir + (G_bits == 4 ? "/cuda/embed.q5k.bin" : "/cuda/embed.q4k.bin"), emb_b);
+    { // shared: embed bf16 原样常驻 (校准即此口径, 两位宽相同) + lm_head q6k -> f16 -> Q8_0 重排 + model.norm (norms bin 末尾)
+        uint64_t emb_b = (uint64_t)VOCAB * D * 2, lmh_b = (uint64_t)VOCAB * (D / 256) * 210;
+        int efd = open_bin(G_dir + "/cuda/embed.bf16.bin", emb_b);
         G_embed = Cu::alloc(emb_b);
         load_dev(efd, 0, emb_b, G_embed);
         close(efd);
@@ -526,7 +526,7 @@ void mimo_init(const char* dir, int gpu, int bits) {
         G_mnorm = Cu::alloc(D * 4);
         Cu::h2d(G_mnorm, nf.data(), D * 4);
         Cu::sync();
-        fprintf(stderr, "ℹ️ shared 加载完成 (embed %s %.2fGB + lm_head Q8_0 %.2fGB, %.1fs)\n", G_bits == 4 ? "q5k" : "q4k", emb_b / 1e9, VOCAB * rbq8 / 1e9, now_s() - t0);
+        fprintf(stderr, "ℹ️ shared 加载完成 (embed bf16 %.2fGB + lm_head Q8_0 %.2fGB, %.1fs)\n", emb_b / 1e9, VOCAB * rbq8 / 1e9, now_s() - t0);
     }
     G_qkvw = Cu::alloc(QKV_B * N_LAYER);
     G_ow = Cu::alloc(O_B * N_LAYER);

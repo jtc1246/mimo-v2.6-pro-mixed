@@ -10,7 +10,7 @@
 
 ## 2. 权重加载
 
-- shared: embed q4_K 原样常驻 (527MB, k_embed_q4k 按 token 行现场反量化); lm_head q6_K -> GPU 反量化 fp16 -> ggml Q8_0 + 272B 组重排 (1.0GB)
+- shared: embed bf16 原样常驻 (1.87GB, k_embed_bf16 按 token 行查表转 f32; 两位宽共用, checkpoint 内 embed.q4k/q5k.bin 保留未用, 缘由见 quant_format.md §12); lm_head q6_K -> GPU 反量化 fp16 -> ggml Q8_0 + 272B 组重排 (1.0GB)
 - 每层: qkv/o q4_K 原样 (10.7GB), norm/sink bf16->f32, 路由 bf16->f32 (651MB), bias f32 host
 - NPU: 逐层读 npu_experts_2bit/layer_NN.bin (整个文件即专家区; O_DIRECT, 双缓冲预取) -> 32 线程 pack 成 8 芯 kernel 布局 (repack_w2.h, 严格 2.625 bpw = 每芯 41.0GB) -> h2d 三段流水; 318GB 共 40-85s (视 page cache)
 - KV: Q8_0 四平面 (K 值 [行][8x192] u8 + 块 scale [行][48] fp16; V 同构 1024/32); 全注意力层 (10 个) 全长 MIMO_CTX 行 (默认 1048576), SWA 层 (60 个) 16384 槽环形 (行 = pos & 16383, 窗口 128; 余量保证 prefill 跑满 chunk 和前缀缓存窗口块免截断拷出, 见 src/mimo.cpp 的 SWA_RS 注释); 1M 共 31.2GB

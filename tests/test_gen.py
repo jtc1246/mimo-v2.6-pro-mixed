@@ -2,6 +2,8 @@
 # 端到端贪心生成对照: 引擎 vs 量化管线 generate_final.py 的历史输出 (bf16 官方 modeling, 同一 checkpoint; 期望输出已内嵌下方 prompts, 原始 log 在本机未入库, 该脚本在 HF checkpoint 仓库的 quant_pipeline/ 下)
 # 两实现精度路径不同, 贪心序列可能在某步分叉; 看前缀一致长度与文本质量
 # 用法 (conda env quant, 需要 tokenizer): MIMO_CTX=4096 python -u test_gen.py [--max-new 60]
+# ⚠️ 2027-01-02 embedding 运行口径改 bf16 (见 docs/impl.md) 后, 下方内嵌参考仍是旧口径 (embed q4_K/q5_K 的 generate_final 历史输出),
+# 对照会整体偏低 (2bit 实测 83.3%/93.3%), 是口径漂移非回归; 参考待空闲时用新口径 generate_final 重生成
 import argparse
 import os
 import sys

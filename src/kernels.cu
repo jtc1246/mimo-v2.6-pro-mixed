@@ -898,6 +898,18 @@ __global__ void __launch_bounds__(256) k_embed_q5k_pf(const uint8_t* E, const in
     for (int i = threadIdx.x; i < k; i += 256) x[i] = dq_q5k_one(r + (i >> 8) * 176, i & 255);
 }
 
+// embed bf16 行查表 -> x f32 (位转换无损, 与量化校准的 embed 口径逐位一致; q4k/q5k 路径保留不再默认使用)
+__global__ void __launch_bounds__(256) k_embed_bf16(const uint16_t* E, const int* dyn, float* x, int k) {
+    const uint16_t* r = E + (uint64_t)dyn[0] * (uint64_t)k;
+    for (int i = threadIdx.x; i < k; i += 256) x[i] = __uint_as_float((uint32_t)r[i] << 16);
+}
+
+__global__ void __launch_bounds__(256) k_embed_bf16_pf(const uint16_t* E, const int* toks, float* X, int k) { // grid (T)
+    const uint16_t* r = E + (uint64_t)toks[blockIdx.x] * (uint64_t)k;
+    float* x = X + (uint64_t)blockIdx.x * k;
+    for (int i = threadIdx.x; i < k; i += 256) x[i] = __uint_as_float((uint32_t)r[i] << 16);
+}
+
 // ==================== prefill 批量 (chunk) ====================
 // y[t][n] f32 = W @ x[t][k] (tensor core, fp16 输入 fp32 累加), 自 glm5.3-mixed/kernels.cu gemm_body 原样移植
 // grid (ceil(T/64), ceil(n/64)), block 128 = 2x2 warp
